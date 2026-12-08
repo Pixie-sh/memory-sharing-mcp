@@ -25,7 +25,7 @@ type (
 	}
 	statsInput  struct{}
 	forgetInput struct {
-		ID string `json:"id" jsonschema:"id of the memory to delete, as returned by recall (\"<provider>:<id>\")"`
+		ID string `json:"id" jsonschema:"id of the memory to delete, as returned by recall (\"<provider>:<id>\" or \"remote:<node>:<id>\")"`
 	}
 	sleepInput struct{}
 )
@@ -48,7 +48,7 @@ func (sleepInput) op() gateway.Op { return gateway.Sleep{} }
 // authenticates with the key of its own HTTP request, not the session's key.
 func newServer(g *gateway.Gateway, log *slog.Logger) *mcp.Server {
 	srv := mcp.NewServer(&mcp.Implementation{Name: "memory-sharing-mcp", Version: Version}, nil)
-	mcp.AddTool(srv, &mcp.Tool{Name: "memory_recall", Description: "Search long-term memory shared across agents and sessions. Call it before substantial work and whenever earlier preferences, decisions, project facts, or past fixes could help. Returns the best matches first, with complete content; ids look like \"<provider>:<id>\"."},
+	mcp.AddTool(srv, &mcp.Tool{Name: "memory_recall", Description: "Search long-term memory shared across agents and sessions. Call it before substantial work and whenever earlier preferences, decisions, project facts, or past fixes could help. Returns ranked candidates with complete content; check that each fits the current task before using it. Optional scores are ranking signals, not probabilities, and aren't comparable across nodes or providers. Peer results include their origin node."},
 		func(ctx context.Context, req *mcp.CallToolRequest, in recallInput) (*mcp.CallToolResult, any, error) {
 			return runTool(ctx, g, log, req, "recall", in.op()), nil, nil
 		})
@@ -60,7 +60,7 @@ func newServer(g *gateway.Gateway, log *slog.Logger) *mcp.Server {
 		func(ctx context.Context, req *mcp.CallToolRequest, in statsInput) (*mcp.CallToolResult, any, error) {
 			return runTool(ctx, g, log, req, "stats", in.op()), nil, nil
 		})
-	mcp.AddTool(srv, &mcp.Tool{Name: "memory_forget", Description: "Delete one memory by the id memory_recall returned, or hide it from recall where the store cannot delete it. Needs a maintenance key and server support."},
+	mcp.AddTool(srv, &mcp.Tool{Name: "memory_forget", Description: "Delete one memory by the id memory_recall returned (including peer ids starting \"remote:\"; the request follows the node chain), or hide it from recall where the store cannot delete it. Needs a maintenance key and server support."},
 		func(ctx context.Context, req *mcp.CallToolRequest, in forgetInput) (*mcp.CallToolResult, any, error) {
 			return runTool(ctx, g, log, req, "forget", in.op()), nil, nil
 		})

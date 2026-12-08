@@ -40,6 +40,7 @@ type Memory struct {
 	ID        string         `json:"id"`
 	Memory    string         `json:"memory"`
 	Provider  string         `json:"provider,omitempty"`
+	Score     *float64       `json:"score,omitempty"` // provider-local ranking signal
 	CreatedAt string         `json:"created_at,omitempty"`
 	UpdatedAt string         `json:"updated_at,omitempty"`
 	AgentID   string         `json:"agent_id,omitempty"`

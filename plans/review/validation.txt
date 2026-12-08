@@ -1,0 +1,25 @@
+$ go build ./...
+exit=0
+
+$ go vet ./...
+exit=0
+
+$ go test -count=1 ./...
+ok  	github.com/pixie-sh/memory-sharing-mcp/cmd/memory-sharing-mcp	0.393s
+ok  	github.com/pixie-sh/memory-sharing-mcp/internal/gateway	0.108s
+ok  	github.com/pixie-sh/memory-sharing-mcp/internal/keys	0.580s
+?   	github.com/pixie-sh/memory-sharing-mcp/internal/provider	[no test files]
+ok  	github.com/pixie-sh/memory-sharing-mcp/internal/provider/mem0	0.026s
+ok  	github.com/pixie-sh/memory-sharing-mcp/internal/provider/mnemosyne	0.008s
+ok  	github.com/pixie-sh/memory-sharing-mcp/internal/provider/pyproc	1.251s
+ok  	github.com/pixie-sh/memory-sharing-mcp/internal/transport	5.921s
+exit=0
+
+$ go test -race -count=1 ./internal/gateway ./internal/transport
+ok  	github.com/pixie-sh/memory-sharing-mcp/internal/gateway	1.074s
+ok  	github.com/pixie-sh/memory-sharing-mcp/internal/transport	7.083s
+exit=0
+
+$ gofmt -l internal cmd
+exit=0
+

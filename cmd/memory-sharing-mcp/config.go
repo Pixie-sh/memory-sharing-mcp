@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // config is the JSON configuration file. Unknown fields are rejected. Paths must be
@@ -27,6 +28,16 @@ type config struct {
 	ProviderLog    bool            `json:"provider_log"`
 	Endpoint       string          `json:"endpoint"`
 	CredentialFile string          `json:"credential_file"`
+	Next           *nextConfig     `json:"next"`
+}
+
+type nextConfig struct {
+	Endpoint       string  `json:"endpoint"`
+	CredentialFile string  `json:"credential_file"`
+	Timeout        string  `json:"timeout"`
+	MinScore       float64 `json:"min_score"`
+
+	timeout time.Duration
 }
 
 // mnemosyneConfig configures the "mnemosyne" provider.
@@ -120,6 +131,21 @@ func (c *config) finish() error {
 		}
 		if *p, err = absPath(*p); err != nil {
 			return err
+		}
+	}
+	if n := c.Next; n != nil {
+		if n.CredentialFile == "" {
+			return errors.New("next.credential_file is required")
+		}
+		if n.CredentialFile, err = absPath(n.CredentialFile); err != nil {
+			return fmt.Errorf("next.credential_file: %w", err)
+		}
+		def(&n.Timeout, "5s")
+		if n.timeout, err = time.ParseDuration(n.Timeout); err != nil || n.timeout <= 0 {
+			return errors.New("next.timeout must be a positive duration")
+		}
+		if n.MinScore < 0 {
+			return errors.New("next.min_score must be nonnegative")
 		}
 	}
 	return checkLoopback(c.Listen)

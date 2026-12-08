@@ -81,6 +81,11 @@ type env struct {
 
 func newEnv(t *testing.T, reply func() (json.RawMessage, error)) *env {
 	t.Helper()
+	return newEnvWithConfig(t, gateway.Config{}, reply)
+}
+
+func newEnvWithConfig(t *testing.T, cfg gateway.Config, reply func() (json.RawMessage, error)) *env {
+	t.Helper()
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -99,7 +104,7 @@ func newEnv(t *testing.T, reply func() (json.RawMessage, error)) *env {
 		t.Fatal(err)
 	}
 	fb := &fakeBackend{reply: reply}
-	g, err := gateway.New(context.Background(), gateway.Config{}, func(context.Context) (gateway.Backend, error) { return fb, nil }, ks)
+	g, err := gateway.New(context.Background(), cfg, func(context.Context) (gateway.Backend, error) { return fb, nil }, ks)
 	if err != nil {
 		t.Fatal(err)
 	}

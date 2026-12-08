@@ -10,11 +10,14 @@ Protocol: see package pyproc. Validation and policy live in the Go gateway;
 this script maps each request to one mem0 call.
 """
 import json
+import math
 import os
 import sys
 import traceback
 import uuid
 from importlib.metadata import PackageNotFoundError, version
+from numbers import Real
+from typing import NoReturn
 
 # Keep the protocol stream private: library prints (Python or C level) go to stderr.
 out = os.fdopen(os.dup(1), "w", buffering=1, encoding="utf-8")
@@ -26,7 +29,7 @@ def send(obj):
     out.write(json.dumps(obj, ensure_ascii=False, default=str) + "\n")
 
 
-def fail(msg):
+def fail(msg: str) -> NoReturn:
     send({"id": 0, "ok": False, "error": msg})
     sys.exit(1)
 
@@ -54,7 +57,7 @@ if "history_db_path" in config:
 config["history_db_path"] = history
 # Where the memories go is the operator's decision, never a default: mem0's own
 # is a Qdrant store under /tmp.
-store = config.get("vector_store")
+store: dict = config.get("vector_store") or {}  # validated below
 if not isinstance(store, dict) or not store.get("provider") or not isinstance(store.get("config"), dict) or not store["config"]:
     fail("mem0.config.vector_store needs a provider and a config saying where memories are stored")
 where = store["config"]
@@ -78,7 +81,9 @@ def qdrant_collection_exists():
         params["https"] = where["https"]
     if not params:
         return os.path.isdir(os.path.join(where["path"], "collection", name))
-    from qdrant_client import QdrantClient
+    # qdrant_client ships with the mem0ai environment; an ImportError here is
+    # caught by the caller and reported as a startup failure.
+    from qdrant_client import QdrantClient  # pyright: ignore[reportMissingImports]
 
     client = QdrantClient(**params)
     try:
@@ -108,7 +113,8 @@ if store["provider"] == "qdrant":
 from mem0 import Memory  # noqa: E402
 
 try:
-    m = Memory.from_config(config)
+    # from_config is mem0's documented factory; absent from its type stubs.
+    m = Memory.from_config(config)  # pyright: ignore[reportAttributeAccessIssue]
 except Exception as e:
     traceback.print_exc()
     fail(f"mem0 configuration: {type(e).__name__}: {e}")
@@ -131,10 +137,11 @@ def remember(a):
 
 
 def item(r):
-    # The contract's fields (provider.Memory); mem0's score and hash stay here.
+    score = r.get("score")
     return {
         "id": r["id"],
         "memory": r["memory"],
+        "score": float(score) if isinstance(score, Real) and not isinstance(score, bool) and math.isfinite(score) else None,
         "created_at": r.get("created_at"),
         "updated_at": r.get("updated_at"),
         "agent_id": r.get("agent_id"),

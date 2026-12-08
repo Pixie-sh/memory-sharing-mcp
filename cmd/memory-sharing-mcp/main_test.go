@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pixie-sh/memory-sharing-mcp/internal/keys"
 )
@@ -66,6 +67,39 @@ func TestConfigRefusesNonLoopbackListen(t *testing.T) {
 	cfg, _ := setup(t, map[string]any{"listen": "0.0.0.0:8790", "mnemosyne": map[string]any{"data_dir": "/x", "python": "/x/py"}})
 	if code, _, errs := cli(t, cfg, "http", "serve"); code != 1 || !strings.Contains(errs, "loopback") {
 		t.Errorf("code %d, stderr %q", code, errs)
+	}
+}
+
+func TestNextConfig(t *testing.T) {
+	cfg, _ := setup(t, map[string]any{"next": map[string]any{
+		"endpoint": "https://peer.example", "credential_file": "~/peer.key", "min_score": 0.3,
+	}})
+	c, err := loadConfig(cfg, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	home, _ := os.UserHomeDir()
+	if n := c.Next; n == nil || n.CredentialFile != filepath.Join(home, "peer.key") || n.timeout != 5*time.Second || n.MinScore != 0.3 {
+		t.Fatalf("unexpected next config: %+v", n)
+	}
+
+	for _, tc := range []struct{ field, value, want string }{
+		{"timeout", "0s", "next.timeout"},
+		{"credential_file", "relative.key", "next.credential_file"},
+		{"endpoint", "http://peer.example", "next.endpoint requires https"},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			keyFile := filepath.Join(t.TempDir(), "peer.key")
+			if err := os.WriteFile(keyFile, []byte("test-peer-key"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			next := map[string]any{"endpoint": "https://peer.example", "credential_file": keyFile}
+			next[tc.field] = tc.value
+			cfg, _ := setup(t, map[string]any{"next": next})
+			if code, _, stderr := cli(t, cfg, "http", "serve"); code != 1 || !strings.Contains(stderr, tc.want) {
+				t.Fatalf("code=%d stderr=%q, want %q", code, stderr, tc.want)
+			}
+		})
 	}
 }
 

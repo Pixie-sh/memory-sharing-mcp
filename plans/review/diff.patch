@@ -1,0 +1,1158 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 72b872d..9cd24c9 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -9,6 +9,11 @@ also lists the pull requests and commits it contains.
+ 
+ ### Added
+ 
++- Optional `next` peer for recall fallback on empty or low-scoring local
++  results. Peer failures leave local results unchanged. Recall includes
++  provider scores when available and identifies peer results by origin.
++  Forget follows the same chain when the id is not found locally, or when it
++  is a peer result's `remote:` id.
+ - Landing page, `docs/index.html`, for GitHub Pages.
+ - Caller nickname in the service log: `mcp serve --caller NAME` (or
+   `MSM_CALLER`), or an `X-Caller` header on HTTP, adds `caller` to each `call`
+@@ -28,6 +33,9 @@ also lists the pull requests and commits it contains.
+ 
+ ### Changed
+ 
++- Forget of an id no node has returns `404 not_found` instead of
++  `{"deleted": false, "hidden": false}`.
++
+ - The Python child-process runner moved out of the Mnemosyne provider into
+   `internal/provider/pyproc`, which both providers use. No behavior change
+   for Mnemosyne.
+diff --git a/README.md b/README.md
+index 999aa0c..f0860a2 100644
+--- a/README.md
++++ b/README.md
+@@ -335,6 +335,41 @@ be absolute or start with `~/`.
+ | `provider_log` | `false` | Pass provider diagnostics to stderr, including the traceback of each failed operation. Off by default because they may quote memory content. |
+ | `endpoint` | `http://<listen>/mcp` | Where `mcp serve` connects: https, or http on loopback. |
+ | `credential_file` | none | Key file `mcp serve` reads. `$MSM_API_KEY` overrides it. |
++| `next` | none | Optional peer that `http serve` asks when recall finds nothing (or only weak matches) and when forget does not find the id locally. |
++
++For example, add this top-level field to the gateway config:
++
++```json
++{"next": {"endpoint": "https://memory.example.com", "credential_file": "~/peer.key", "timeout": "5s", "min_score": 0}}
++```
++
++Use a trusted peer: it receives the recall query and `top_k`. `endpoint` is
++its base URL, without `/mcp` or `/v1/recall`; use HTTPS or loopback HTTP. Use a
++key from the peer and an owner-only file (mode `0600` or `0400`). A read-only
++key chains recall only; for forget to chain too, use a maintenance key on a
++peer with `allow_forget: true`.
++`$MSM_API_KEY` does not override the peer key. The timeout defaults to `5s`.
++
++With `min_score: 0` (the default), only empty results go to the peer. A positive
++threshold also triggers fallback when the best local result has a score below
++it. If that result has no score, only empty results trigger fallback. Start at
++zero and calibrate any threshold on the local provider. Higher scores are
++assumed better; with a vector store that reports distances, keep it at zero.
++Each node waits for its peer's whole answer, including the peer's own
++fallback, so the outermost timeout bounds the chain: give nodes further down a
++shorter `timeout`. Peer results go first,
++then local results, up to `top_k`. An empty or failed peer response leaves the
++local result unchanged. A recall or forget can traverse at most three peer
++hops. remember, stats and sleep stay local.
++
++Forget tries the local store first. If the id is neither deleted nor hidden
++there, it goes to `next`, which does the same. An id from a peer result
++(`remote:<node>:<id>`) skips the local store and goes straight down the chain.
++If no node has the memory, forget returns `404 not_found`. Unlike recall, peer
++failures are errors: `403` if the peer key may not forget, `502
++indeterminate` if the peer is down or times out (the delete may have
++happened). Stores that began as a copy share ids, so a local miss can delete
++the peer's copy.
+ 
+ ## API keys
+ 
+@@ -352,6 +387,21 @@ memory-sharing-mcp mcp keys revoke <key-id>
+ | forget | no | no | only with `allow_forget` |
+ | sleep (consolidate) | no | no | only with `allow_sleep` |
+ 
++Deleting memories is off by default. A read-write key gets
++`forbidden: role read-write may not forget`, and so does a maintenance key
++until the service's config sets `"allow_forget": true`. To let an agent delete
++wrong memories, on the machine that runs `http serve`:
++
++1. Set `"allow_forget": true` in its config and restart the service.
++2. Create a key for that agent: `memory-sharing-mcp mcp keygen --name <agent> --role maintenance`.
++3. Point the agent's `credential_file` at the new key file, then revoke its old
++   key with `mcp keys revoke <id>`.
++
++A maintenance key can also recall and remember, so it can replace the agent's
++read-write key. With `next` set, forget follows the chain (see `next` above);
++the `next` key must then be a maintenance key on the peer. Mnemosyne memories consolidated by `sleep`
++cannot be deleted; forget hides them instead (`"hidden": true`).
++
+ - The registry stores only SHA-256 hashes. A secret cannot be printed again; to
+   rotate, create a new key, update clients, then revoke the old one.
+ - Revocation applies to the running service within about two seconds, or at once
+@@ -583,7 +633,7 @@ curl -s -H "Authorization: Bearer $KEY" -d '{"query":"deploy steps","top_k":5}'
+ | --- | --- |
+ | recall | `query` (required, ≤ 4096 bytes), `top_k` (1–50, default 5) |
+ | remember | `content` (required, ≤ 32 KiB), `source` (≤ 64 bytes; default: key name, or `gateway` for an unnamed key), `importance` (0–1, default 0.5) |
+-| forget | `id`, as returned by recall or remember |
++| forget | `id`, as returned by recall or remember (local or `remote:`) |
+ | stats, sleep | none |
+ 
+ Results are the same whichever store is behind the gateway. They follow
+@@ -599,17 +649,19 @@ mem0 results reads them unchanged:
+ {"results": [{"id": "mnemosyne:9c1e...", "memory": "...", "event": "ADD", "provider": "mnemosyne"}]}
+ // forget: deleted, or hidden (kept but never recalled) where the store
+ // cannot delete it, such as Mnemosyne memories consolidated by sleep;
+-// both false when the id is not found
+-{"deleted": true, "hidden": false}
++// a 404 not_found error when no node has the id; "node" names the peer
++// that deleted it, when not this one
++{"deleted": true, "hidden": false, "node": "memory.example.com"}
+ // stats, sleep: each provider's own report, keyed by provider
+ {"providers": {"mnemosyne": {...}}}
+ ```
+ 
+-- IDs carry their provider as a prefix.
++- Local IDs carry their provider as a prefix. Peer results have `node`, the
++  original `peer_id`, and a namespaced `id` that forget routes to that peer.
+ - `agent_id` is the API key that wrote the memory, where the store records it.
+ - Store-specific fields go in `metadata`.
+-- Fields a store does not have are omitted. There is no `score` yet, because
+-  scores from different stores are not comparable.
++- Optional `score` is Mnemosyne's hybrid ranking score or mem0's search score,
++  when available. It is not a probability or comparable across nodes or providers.
+ 
+ Errors are `{"error": "<class>", "message": "..."}`:
+ 
+@@ -618,6 +670,7 @@ Errors are `{"error": "<class>", "message": "..."}`:
+ | 400 | `validation` |
+ | 401 | `unauthorized` |
+ | 403 | `forbidden` |
++| 404 | `not_found` |
+ | 413 | `too_large` |
+ | 422 | `provider` |
+ | 429 | `busy` |
+diff --git a/cmd/memory-sharing-mcp/config.go b/cmd/memory-sharing-mcp/config.go
+index 58ffb85..a1f128f 100644
+--- a/cmd/memory-sharing-mcp/config.go
++++ b/cmd/memory-sharing-mcp/config.go
+@@ -10,6 +10,7 @@ import (
+ 	"os"
+ 	"path/filepath"
+ 	"strings"
++	"time"
+ )
+ 
+ // config is the JSON configuration file. Unknown fields are rejected. Paths must be
+@@ -27,6 +28,16 @@ type config struct {
+ 	ProviderLog    bool            `json:"provider_log"`
+ 	Endpoint       string          `json:"endpoint"`
+ 	CredentialFile string          `json:"credential_file"`
++	Next           *nextConfig     `json:"next"`
++}
++
++type nextConfig struct {
++	Endpoint       string  `json:"endpoint"`
++	CredentialFile string  `json:"credential_file"`
++	Timeout        string  `json:"timeout"`
++	MinScore       float64 `json:"min_score"`
++
++	timeout time.Duration
+ }
+ 
+ // mnemosyneConfig configures the "mnemosyne" provider.
+@@ -122,6 +133,21 @@ func (c *config) finish() error {
+ 			return err
+ 		}
+ 	}
++	if n := c.Next; n != nil {
++		if n.CredentialFile == "" {
++			return errors.New("next.credential_file is required")
++		}
++		if n.CredentialFile, err = absPath(n.CredentialFile); err != nil {
++			return fmt.Errorf("next.credential_file: %w", err)
++		}
++		def(&n.Timeout, "5s")
++		if n.timeout, err = time.ParseDuration(n.Timeout); err != nil || n.timeout <= 0 {
++			return errors.New("next.timeout must be a positive duration")
++		}
++		if n.MinScore < 0 {
++			return errors.New("next.min_score must be nonnegative")
++		}
++	}
+ 	return checkLoopback(c.Listen)
+ }
+ 
+diff --git a/cmd/memory-sharing-mcp/main.go b/cmd/memory-sharing-mcp/main.go
+index c7e738e..696af9b 100644
+--- a/cmd/memory-sharing-mcp/main.go
++++ b/cmd/memory-sharing-mcp/main.go
+@@ -159,6 +159,17 @@ func report(stderr io.Writer, err error) int {
+ // httpServe owns the canonical store for the life of the process: it holds the
+ // lock, runs the one provider, and serves HTTP until a signal arrives.
+ func httpServe(ctx context.Context, cfg config, log *slog.Logger, providerOut io.Writer) error {
++	gcfg := gateway.Config{Provider: cfg.Provider, AllowForget: cfg.AllowForget, AllowSleep: cfg.AllowSleep}
++	if n := cfg.Next; n != nil {
++		secret, err := credentialFromFile(n.CredentialFile)
++		if err != nil {
++			return fmt.Errorf("next credential: %w", err)
++		}
++		gcfg.Next, err = gateway.NewRecallPeer(n.Endpoint, secret, n.timeout, n.MinScore, log)
++		if err != nil {
++			return err
++		}
++	}
+ 	providerStderr := io.Discard
+ 	if cfg.ProviderLog {
+ 		providerStderr = providerOut
+@@ -229,7 +240,7 @@ func httpServe(ctx context.Context, cfg config, log *slog.Logger, providerOut io
+ 		return err
+ 	}
+ 	ln.Close()
+-	g, err := gateway.New(ctx, gateway.Config{Provider: cfg.Provider, AllowForget: cfg.AllowForget, AllowSleep: cfg.AllowSleep}, start, ks)
++	g, err := gateway.New(ctx, gcfg, start, ks)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -340,7 +351,11 @@ func credential(cfg config) (string, error) {
+ 	if cfg.CredentialFile == "" {
+ 		return "", errors.New("no API key: set MSM_API_KEY or credential_file in the config file")
+ 	}
+-	f, err := os.Open(cfg.CredentialFile)
++	return credentialFromFile(cfg.CredentialFile)
++}
++
++func credentialFromFile(path string) (string, error) {
++	f, err := os.Open(path)
+ 	if err != nil {
+ 		return "", err
+ 	}
+@@ -349,7 +364,7 @@ func credential(cfg config) (string, error) {
+ 	if err != nil {
+ 		return "", err
+ 	}
+-	if err := keys.OwnerOnly(fi, "credential file "+cfg.CredentialFile, 0o600); err != nil {
++	if err := keys.OwnerOnly(fi, "credential file "+path, 0o600); err != nil {
+ 		return "", err
+ 	}
+ 	b, err := io.ReadAll(f)
+@@ -358,7 +373,7 @@ func credential(cfg config) (string, error) {
+ 	}
+ 	s := strings.TrimSpace(string(b))
+ 	if s == "" {
+-		return "", fmt.Errorf("credential file %s is empty", cfg.CredentialFile)
++		return "", fmt.Errorf("credential file %s is empty", path)
+ 	}
+ 	return s, nil
+ }
+diff --git a/cmd/memory-sharing-mcp/main_test.go b/cmd/memory-sharing-mcp/main_test.go
+index d70f897..60aa62a 100644
+--- a/cmd/memory-sharing-mcp/main_test.go
++++ b/cmd/memory-sharing-mcp/main_test.go
+@@ -12,6 +12,7 @@ import (
+ 	"runtime"
+ 	"strings"
+ 	"testing"
++	"time"
+ 
+ 	"github.com/pixie-sh/memory-sharing-mcp/internal/keys"
+ )
+@@ -69,6 +70,39 @@ func TestConfigRefusesNonLoopbackListen(t *testing.T) {
+ 	}
+ }
+ 
++func TestNextConfig(t *testing.T) {
++	cfg, _ := setup(t, map[string]any{"next": map[string]any{
++		"endpoint": "https://peer.example", "credential_file": "~/peer.key", "min_score": 0.3,
++	}})
++	c, err := loadConfig(cfg, true)
++	if err != nil {
++		t.Fatal(err)
++	}
++	home, _ := os.UserHomeDir()
++	if n := c.Next; n == nil || n.CredentialFile != filepath.Join(home, "peer.key") || n.timeout != 5*time.Second || n.MinScore != 0.3 {
++		t.Fatalf("unexpected next config: %+v", n)
++	}
++
++	for _, tc := range []struct{ field, value, want string }{
++		{"timeout", "0s", "next.timeout"},
++		{"credential_file", "relative.key", "next.credential_file"},
++		{"endpoint", "http://peer.example", "next.endpoint requires https"},
++	} {
++		t.Run(tc.field, func(t *testing.T) {
++			keyFile := filepath.Join(t.TempDir(), "peer.key")
++			if err := os.WriteFile(keyFile, []byte("test-peer-key"), 0o600); err != nil {
++				t.Fatal(err)
++			}
++			next := map[string]any{"endpoint": "https://peer.example", "credential_file": keyFile}
++			next[tc.field] = tc.value
++			cfg, _ := setup(t, map[string]any{"next": next})
++			if code, _, stderr := cli(t, cfg, "http", "serve"); code != 1 || !strings.Contains(stderr, tc.want) {
++				t.Fatalf("code=%d stderr=%q, want %q", code, stderr, tc.want)
++			}
++		})
++	}
++}
++
+ func TestMnemosyneConfig(t *testing.T) {
+ 	cfg, _ := setup(t, map[string]any{"mnemosyne": map[string]any{
+ 		"data_dir": "~/store", "python": "/py", "session": "team", "version": "9.9.9",
+diff --git a/internal/gateway/gateway.go b/internal/gateway/gateway.go
+index a0119ce..7ed219e 100644
+--- a/internal/gateway/gateway.go
++++ b/internal/gateway/gateway.go
+@@ -30,6 +30,7 @@ var (
+ 	ErrBusy         = errors.New("gateway busy")
+ 	ErrUnavailable  = provider.ErrUnavailable
+ 	ErrShuttingDown = errors.New("gateway shutting down")
++	ErrNotFound     = errors.New("not found")
+ )
+ 
+ // Op is one memory operation. Only the types below implement it.
+@@ -41,6 +42,7 @@ type Op interface {
+ type Recall struct {
+ 	Query string
+ 	TopK  int
++	Hops  int // inbound peer hops; negative disables forwarding
+ }
+ 
+ // Remember stores a memory. Source defaults to the key name; Importance to 0.5.
+@@ -52,8 +54,12 @@ type Remember struct {
+ 
+ type Stats struct{}
+ 
+-// Forget deletes one memory by ID.
+-type Forget struct{ ID string }
++// Forget deletes one memory by ID. A local miss, or a "remote:<node>:<id>" ID,
++// goes to the next peer; Hops is as in Recall.
++type Forget struct {
++	ID   string
++	Hops int
++}
+ 
+ type Sleep struct{}
+ 
+@@ -91,6 +97,7 @@ type Config struct {
+ 	MaxRestarts  int
+ 	AllowForget  bool
+ 	AllowSleep   bool
++	Next         *RecallPeer
+ 
+ 	restartBase time.Duration
+ }
+@@ -220,6 +227,9 @@ func (g *Gateway) giveUp() {
+ // Do validates and authorizes op, then waits for its result. If ctx ends first,
+ // Do returns ctx.Err(); a job already queued is still run or skipped, never requeued.
+ func (g *Gateway) Do(ctx context.Context, key keys.Key, op Op) (json.RawMessage, error) {
++	if f, ok := op.(Forget); ok && strings.HasPrefix(f.ID, "remote:") {
++		return g.forgetRemote(key, ctx, f)
++	}
+ 	args, err := prepare(key, op, g.cfg.Provider)
+ 	if err != nil {
+ 		return nil, err
+@@ -240,35 +250,82 @@ func (g *Gateway) Do(ctx context.Context, key keys.Key, op Op) (json.RawMessage,
+ 		if r.err != nil {
+ 			return nil, r.err
+ 		}
+-		return contract(g.cfg.Provider, op, r.raw)
++		if f, ok := op.(Forget); ok {
++			return g.forgetMiss(ctx, f, r.raw)
++		}
++		return g.contract(ctx, op, r.raw)
+ 	case <-ctx.Done():
+ 		return nil, ctx.Err()
+ 	}
+ }
+ 
++// forgetMiss returns a local delete or hide, and otherwise asks the next peer.
++func (g *Gateway) forgetMiss(ctx context.Context, f Forget, raw json.RawMessage) (json.RawMessage, error) {
++	var res struct{ Deleted, Hidden bool }
++	if err := json.Unmarshal(raw, &res); err != nil {
++		return nil, &provider.OpError{Msg: "InvalidResult: " + err.Error()}
++	}
++	if res.Deleted || res.Hidden {
++		return raw, nil
++	}
++	return g.forgetNext(ctx, f.ID, f.Hops)
++}
++
++// forgetRemote routes a peer result's ID without touching the local store.
++func (g *Gateway) forgetRemote(key keys.Key, ctx context.Context, f Forget) (json.RawMessage, error) {
++	// Node names may contain ':' (host:port), so match the known peer as a prefix.
++	rest := strings.TrimPrefix(f.ID, "remote:")
++	if !strings.Contains(rest, ":") || strings.HasPrefix(rest, ":") || strings.HasSuffix(rest, ":") || len(f.ID) > 512 || !utf8.ValidString(f.ID) {
++		return nil, invalid("id must be remote:<node>:<id>")
++	}
++	if !permitted(g.cfg, key.Role, "forget") {
++		return nil, fmt.Errorf("%w: role %s may not forget", ErrForbidden, key.Role)
++	}
++	id := f.ID
++	if n := g.cfg.Next; n != nil {
++		if peerID, ok := strings.CutPrefix(rest, n.node+":"); ok && peerID != "" {
++			id = peerID // the peer's own ID; nodes further on get it unchanged
++		}
++	}
++	return g.forgetNext(ctx, id, f.Hops)
++}
++
++func (g *Gateway) forgetNext(ctx context.Context, id string, hops int) (json.RawMessage, error) {
++	n := g.cfg.Next
++	if n == nil || hops < 0 || hops >= maxRecallHops {
++		return nil, fmt.Errorf("%w: memory not found on any node", ErrNotFound)
++	}
++	return n.forget(ctx, id, hops)
++}
++
+ // contract turns a provider result into the client contract, which follows mem0's
+ // shapes: recall results and remember IDs get the "<provider>:" prefix, remember
+ // reports {results: [{id, memory, event: "ADD"}]}, and stats and sleep are keyed
+ // by provider name. A result that does not match the provider contract is an
+ // *OpError; the operation itself did complete.
+-func contract(name string, op Op, raw json.RawMessage) (json.RawMessage, error) {
++func (g *Gateway) contract(ctx context.Context, op Op, raw json.RawMessage) (json.RawMessage, error) {
++	name := g.cfg.Provider
+ 	bad := func(err error) (json.RawMessage, error) {
+ 		return nil, &provider.OpError{Msg: "InvalidResult: " + err.Error()}
+ 	}
+ 	switch o := op.(type) {
+ 	case Recall:
+-		var r struct{ Results []provider.Memory }
+-		if err := json.Unmarshal(raw, &r); err != nil {
++		// Decode only provider fields; origin and remote IDs are gateway-owned.
++		var local struct{ Results []provider.Memory }
++		if err := json.Unmarshal(raw, &local); err != nil {
+ 			return bad(err)
+ 		}
+-		if r.Results == nil {
+-			r.Results = []provider.Memory{}
++		r := recallResult{Results: make([]recallMemory, 0, len(local.Results))}
++		for _, m := range local.Results {
++			m.ID = name + ":" + m.ID
++			m.Provider = name
++			r.Results = append(r.Results, recallMemory{Memory: m})
+ 		}
+-		for i := range r.Results {
+-			r.Results[i].ID = name + ":" + r.Results[i].ID
+-			r.Results[i].Provider = name
++		// Call the peer after the provider job has finished, outside its queue.
++		if next := g.cfg.Next; next != nil {
++			r.Results = next.fallback(ctx, o, r.Results)
+ 		}
+-		return json.Marshal(map[string]any{"results": r.Results})
++		return json.Marshal(r)
+ 	case Remember:
+ 		var r struct{ ID string }
+ 		if err := json.Unmarshal(raw, &r); err != nil {
+diff --git a/internal/gateway/gateway_test.go b/internal/gateway/gateway_test.go
+index 9641cad..2ccf750 100644
+--- a/internal/gateway/gateway_test.go
++++ b/internal/gateway/gateway_test.go
+@@ -207,7 +207,9 @@ func TestPermissions(t *testing.T) {
+ 	}
+ 	for _, tt := range tests {
+ 		t.Run(fmt.Sprintf("%s_%s_%v", tt.key.Role, tt.op.name(), tt.cfg.AllowForget), func(t *testing.T) {
+-			f := &fake{}
++			f := &fake{call: func(context.Context, string, any) (json.RawMessage, error) {
++				return json.RawMessage(`{"deleted":true}`), nil
++			}}
+ 			g, _ := open(t, tt.cfg, allKeys(), f)
+ 			_, err := g.Do(context.Background(), tt.key, tt.op)
+ 			if tt.want && err != nil {
+@@ -223,7 +225,9 @@ func TestPermissions(t *testing.T) {
+ func TestValidation(t *testing.T) {
+ 	nan, inf, neg, over := math.NaN(), math.Inf(1), -0.1, 1.1
+ 	zero, one := 0.0, 1.0
+-	f := &fake{}
++	f := &fake{call: func(context.Context, string, any) (json.RawMessage, error) {
++		return json.RawMessage(`{"deleted":true}`), nil
++	}}
+ 	g, _ := open(t, Config{AllowForget: true}, allKeys(), f)
+ 	ctx := context.Background()
+ 
+@@ -697,6 +701,7 @@ func TestNotReadyAfterShutdown(t *testing.T) {
+ }
+ 
+ func TestContractShapesResults(t *testing.T) {
++	g := Gateway{cfg: Config{Provider: "mnemosyne"}}
+ 	imp := 0.9
+ 	for _, tc := range []struct {
+ 		op        Op
+@@ -710,13 +715,13 @@ func TestContractShapesResults(t *testing.T) {
+ 		{Stats{}, `{"total":1}`, `{"providers":{"mnemosyne":{"total":1}}}`},
+ 		{Forget{ID: "mnemosyne:m1"}, `{"deleted":true}`, `{"deleted":true}`},
+ 	} {
+-		got, err := contract("mnemosyne", tc.op, json.RawMessage(tc.raw))
++		got, err := g.contract(t.Context(), tc.op, json.RawMessage(tc.raw))
+ 		if err != nil || string(got) != tc.want {
+ 			t.Errorf("%T %s: got %s, %v; want %s", tc.op, tc.raw, got, err, tc.want)
+ 		}
+ 	}
+ 	var opErr *provider.OpError
+-	if _, err := contract("mnemosyne", Recall{}, json.RawMessage(`{"results":"nope"}`)); !errors.As(err, &opErr) {
++	if _, err := g.contract(t.Context(), Recall{}, json.RawMessage(`{"results":"nope"}`)); !errors.As(err, &opErr) {
+ 		t.Errorf("malformed recall: err = %v, want *OpError", err)
+ 	}
+ }
+diff --git a/internal/provider/mem0/mem0.py b/internal/provider/mem0/mem0.py
+index cda2a79..9416f66 100644
+--- a/internal/provider/mem0/mem0.py
++++ b/internal/provider/mem0/mem0.py
+@@ -10,11 +10,13 @@ Protocol: see package pyproc. Validation and policy live in the Go gateway;
+ this script maps each request to one mem0 call.
+ """
+ import json
++import math
+ import os
+ import sys
+ import traceback
+ import uuid
+ from importlib.metadata import PackageNotFoundError, version
++from numbers import Real
+ 
+ # Keep the protocol stream private: library prints (Python or C level) go to stderr.
+ out = os.fdopen(os.dup(1), "w", buffering=1, encoding="utf-8")
+@@ -131,10 +133,11 @@ def remember(a):
+ 
+ 
+ def item(r):
+-    # The contract's fields (provider.Memory); mem0's score and hash stay here.
++    score = r.get("score")
+     return {
+         "id": r["id"],
+         "memory": r["memory"],
++        "score": float(score) if isinstance(score, Real) and not isinstance(score, bool) and math.isfinite(score) else None,
+         "created_at": r.get("created_at"),
+         "updated_at": r.get("updated_at"),
+         "agent_id": r.get("agent_id"),
+diff --git a/internal/provider/mnemosyne/mnemosyne.py b/internal/provider/mnemosyne/mnemosyne.py
+index 784eea2..5c5fe6a 100644
+--- a/internal/provider/mnemosyne/mnemosyne.py
++++ b/internal/provider/mnemosyne/mnemosyne.py
+@@ -8,9 +8,11 @@ readiness or a startup failure. Validation and policy live in the Go gateway;
+ this script maps each request to one Mnemosyne call.
+ """
+ import json
++import math
+ import os
+ import sys
+ import traceback
++from numbers import Real
+ 
+ # Keep the protocol stream private: library prints (Python or C level) go to stderr.
+ out = os.fdopen(os.dup(1), "w", buffering=1, encoding="utf-8")
+@@ -66,7 +68,8 @@ def remember(a):
+ 
+ 
+ def item(r):
+-    # The contract's fields (provider.Memory, mem0 names); scoring internals stay here.
++    # Keep the final rank score, not the individual scoring components.
++    score = r.get("score")
+     meta = {k: r[k] for k in ("source", "importance") if r.get(k) is not None}
+     # recall cuts content to 500 characters; get() is a pure read of the whole memory,
+     # needed only when the cut may have happened.
+@@ -74,6 +77,7 @@ def item(r):
+     return {
+         "id": r["id"],
+         "memory": full["content"] if full else r["content"],
++        "score": float(score) if isinstance(score, Real) and not isinstance(score, bool) and math.isfinite(score) else None,
+         "created_at": r.get("timestamp"),
+         "agent_id": r.get("author_id"),
+         "metadata": meta,
+diff --git a/internal/provider/provider.go b/internal/provider/provider.go
+index 5cd03b0..6a3b5e2 100644
+--- a/internal/provider/provider.go
++++ b/internal/provider/provider.go
+@@ -40,6 +40,7 @@ type Memory struct {
+ 	ID        string         `json:"id"`
+ 	Memory    string         `json:"memory"`
+ 	Provider  string         `json:"provider,omitempty"`
++	Score     *float64       `json:"score,omitempty"` // provider-local ranking signal
+ 	CreatedAt string         `json:"created_at,omitempty"`
+ 	UpdatedAt string         `json:"updated_at,omitempty"`
+ 	AgentID   string         `json:"agent_id,omitempty"`
+diff --git a/internal/transport/http.go b/internal/transport/http.go
+index 588c100..5c0460b 100644
+--- a/internal/transport/http.go
++++ b/internal/transport/http.go
+@@ -11,6 +11,7 @@ import (
+ 	"log/slog"
+ 	"net"
+ 	"net/http"
++	"strconv"
+ 	"strings"
+ 	"time"
+ 
+@@ -131,7 +132,24 @@ func rest[In any](g *gateway.Gateway, ks *keys.Set, log *slog.Logger, name strin
+ 			logCall(log, "rest", name, key.ID, caller, class, start)
+ 			return
+ 		}
+-		raw, err := g.Do(r.Context(), key, mk(in))
++		op := mk(in)
++		hops := 0
++		if vals := r.Header.Values(gateway.RecallHopHeader); len(vals) != 0 {
++			n, err := strconv.Atoi(vals[0])
++			if len(vals) != 1 || err != nil || n < 0 {
++				n = -1 // malformed hop markers never restart the chain
++			}
++			hops = n
++		}
++		switch o := op.(type) {
++		case gateway.Recall:
++			o.Hops = hops
++			op = o
++		case gateway.Forget:
++			o.Hops = hops
++			op = o
++		}
++		raw, err := g.Do(r.Context(), key, op)
+ 		if err != nil {
+ 			class, status, msg := outcome(err)
+ 			writeError(w, status, class, msg)
+@@ -167,6 +185,8 @@ func outcome(err error) (class string, status int, msg string) {
+ 	switch {
+ 	case errors.Is(err, gateway.ErrValidation):
+ 		return "validation", http.StatusBadRequest, err.Error()
++	case errors.Is(err, gateway.ErrNotFound):
++		return "not_found", http.StatusNotFound, err.Error()
+ 	case errors.Is(err, gateway.ErrForbidden):
+ 		return "forbidden", http.StatusForbidden, err.Error()
+ 	case errors.Is(err, gateway.ErrBusy):
+diff --git a/internal/transport/http_test.go b/internal/transport/http_test.go
+index f85b061..5be3dfd 100644
+--- a/internal/transport/http_test.go
++++ b/internal/transport/http_test.go
+@@ -80,6 +80,11 @@ type env struct {
+ }
+ 
+ func newEnv(t *testing.T, reply func() (json.RawMessage, error)) *env {
++	t.Helper()
++	return newEnvWithConfig(t, gateway.Config{}, reply)
++}
++
++func newEnvWithConfig(t *testing.T, cfg gateway.Config, reply func() (json.RawMessage, error)) *env {
+ 	t.Helper()
+ 	dir := t.TempDir()
+ 	if err := os.Chmod(dir, 0o700); err != nil {
+@@ -99,7 +104,7 @@ func newEnv(t *testing.T, reply func() (json.RawMessage, error)) *env {
+ 		t.Fatal(err)
+ 	}
+ 	fb := &fakeBackend{reply: reply}
+-	g, err := gateway.New(context.Background(), gateway.Config{}, func(context.Context) (gateway.Backend, error) { return fb, nil }, ks)
++	g, err := gateway.New(context.Background(), cfg, func(context.Context) (gateway.Backend, error) { return fb, nil }, ks)
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+diff --git a/internal/transport/mcp.go b/internal/transport/mcp.go
+index 1c28653..0ff8e9a 100644
+--- a/internal/transport/mcp.go
++++ b/internal/transport/mcp.go
+@@ -25,7 +25,7 @@ type (
+ 	}
+ 	statsInput  struct{}
+ 	forgetInput struct {
+-		ID string `json:"id" jsonschema:"id of the memory to delete, as returned by recall (\"<provider>:<id>\")"`
++		ID string `json:"id" jsonschema:"id of the memory to delete, as returned by recall (\"<provider>:<id>\" or \"remote:<node>:<id>\")"`
+ 	}
+ 	sleepInput struct{}
+ )
+@@ -48,7 +48,7 @@ func (sleepInput) op() gateway.Op { return gateway.Sleep{} }
+ // authenticates with the key of its own HTTP request, not the session's key.
+ func newServer(g *gateway.Gateway, log *slog.Logger) *mcp.Server {
+ 	srv := mcp.NewServer(&mcp.Implementation{Name: "memory-sharing-mcp", Version: Version}, nil)
+-	mcp.AddTool(srv, &mcp.Tool{Name: "memory_recall", Description: "Search long-term memory shared across agents and sessions. Call it before substantial work and whenever earlier preferences, decisions, project facts, or past fixes could help. Returns the best matches first, with complete content; ids look like \"<provider>:<id>\"."},
++	mcp.AddTool(srv, &mcp.Tool{Name: "memory_recall", Description: "Search long-term memory shared across agents and sessions. Call it before substantial work and whenever earlier preferences, decisions, project facts, or past fixes could help. Returns ranked candidates with complete content; check that each fits the current task before using it. Optional scores are ranking signals, not probabilities, and aren't comparable across nodes or providers. Peer results include their origin node."},
+ 		func(ctx context.Context, req *mcp.CallToolRequest, in recallInput) (*mcp.CallToolResult, any, error) {
+ 			return runTool(ctx, g, log, req, "recall", in.op()), nil, nil
+ 		})
+@@ -60,7 +60,7 @@ func newServer(g *gateway.Gateway, log *slog.Logger) *mcp.Server {
+ 		func(ctx context.Context, req *mcp.CallToolRequest, in statsInput) (*mcp.CallToolResult, any, error) {
+ 			return runTool(ctx, g, log, req, "stats", in.op()), nil, nil
+ 		})
+-	mcp.AddTool(srv, &mcp.Tool{Name: "memory_forget", Description: "Delete one memory by the id memory_recall returned, or hide it from recall where the store cannot delete it. Needs a maintenance key and server support."},
++	mcp.AddTool(srv, &mcp.Tool{Name: "memory_forget", Description: "Delete one memory by the id memory_recall returned (including peer ids starting \"remote:\"; the request follows the node chain), or hide it from recall where the store cannot delete it. Needs a maintenance key and server support."},
+ 		func(ctx context.Context, req *mcp.CallToolRequest, in forgetInput) (*mcp.CallToolResult, any, error) {
+ 			return runTool(ctx, g, log, req, "forget", in.op()), nil, nil
+ 		})
+diff --git a/internal/gateway/peer.go b/internal/gateway/peer.go
+new file mode 100644
+index 0000000..83275e2
+--- /dev/null
++++ b/internal/gateway/peer.go
+@@ -0,0 +1,176 @@
++package gateway
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"log/slog"
++	"net"
++	"net/http"
++	"net/url"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/pixie-sh/memory-sharing-mcp/internal/provider"
++)
++
++const (
++	RecallHopHeader = "X-MSM-Hops"
++	maxRecallHops   = 3
++	maxPeerBody     = 16 << 20 // up to 50 results with full, JSON-escaped content
++)
++
++type recallMemory struct {
++	provider.Memory
++	Node   string `json:"node,omitempty"`
++	PeerID string `json:"peer_id,omitempty"`
++}
++
++type recallResult struct {
++	Results []recallMemory `json:"results"`
++}
++
++// RecallPeer is one optional next hop. It is safe for concurrent recalls.
++type RecallPeer struct {
++	endpoint, node, secret string
++	minScore               float64
++	client                 http.Client
++	log                    *slog.Logger
++}
++
++// NewRecallPeer configures a peer without contacting it.
++func NewRecallPeer(endpoint, secret string, timeout time.Duration, minScore float64, log *slog.Logger) (*RecallPeer, error) {
++	u, err := url.Parse(endpoint)
++	if err != nil || u.Hostname() == "" || u.User != nil || strings.ContainsAny(endpoint, "?#") || (u.EscapedPath() != "" && u.EscapedPath() != "/") {
++		return nil, errors.New("next.endpoint must be a base URL without a path, credentials, query, or fragment")
++	}
++	host := u.Hostname()
++	if u.Scheme != "https" && !(u.Scheme == "http" && (host == "localhost" || net.ParseIP(host).IsLoopback())) {
++		return nil, errors.New("next.endpoint requires https, or http on loopback")
++	}
++	u.Path = ""
++	return &RecallPeer{
++		endpoint: u.String(), node: u.Host, secret: secret, minScore: minScore, log: log,
++		client: http.Client{
++			Timeout:       timeout,
++			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
++		},
++	}, nil
++}
++
++func (p *RecallPeer) fallback(ctx context.Context, op Recall, local []recallMemory) []recallMemory {
++	if op.Hops < 0 || op.Hops >= maxRecallHops {
++		return local
++	}
++	if len(local) > 0 {
++		// Providers return the best match first. A missing score isn't a weak match.
++		if score := local[0].Score; p.minScore == 0 || score == nil || *score >= p.minScore {
++			return local
++		}
++	}
++	if op.TopK == 0 {
++		op.TopK = 5
++	}
++	peer := p.fetch(ctx, op)
++	p.log.Info("recall fallback", "node", p.node, "local", len(local), "peer", len(peer))
++	if len(peer) == 0 {
++		return local
++	}
++	return append(peer, local...)[:min(op.TopK, len(peer)+len(local))]
++}
++
++func (p *RecallPeer) fetch(ctx context.Context, op Recall) []recallMemory {
++	fail := func(reason string, status int) []recallMemory {
++		p.log.Warn("recall peer failed", "node", p.node, "reason", reason, "status", status)
++		return nil
++	}
++	body, _ := json.Marshal(struct {
++		Query string `json:"query"`
++		TopK  int    `json:"top_k"`
++	}{op.Query, op.TopK})
++	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint+"/v1/recall", bytes.NewReader(body))
++	if err != nil {
++		return fail("request", 0)
++	}
++	req.Header.Set("Authorization", "Bearer "+p.secret)
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set(RecallHopHeader, strconv.Itoa(op.Hops+1))
++	resp, err := p.client.Do(req)
++	if err != nil {
++		return fail("transport", 0)
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode != http.StatusOK {
++		return fail("http", resp.StatusCode)
++	}
++	data, err := io.ReadAll(io.LimitReader(resp.Body, maxPeerBody+1))
++	var r recallResult
++	if err != nil || len(data) > maxPeerBody || json.Unmarshal(data, &r) != nil || r.Results == nil || len(r.Results) > op.TopK {
++		return fail("response", 0)
++	}
++	for i := range r.Results {
++		m := &r.Results[i]
++		if m.ID == "" || m.Memory.Memory == "" {
++			return fail("response", 0)
++		}
++		if m.Node == "" || m.PeerID == "" {
++			m.Node, m.PeerID = p.node, m.ID
++		}
++		// Copied stores can contain the same provider ID. Never let this ID
++		// pass local forget validation, even if the underlying ID exists here.
++		m.ID = "remote:" + m.Node + ":" + m.PeerID
++	}
++	return r.Results
++}
++
++// forget asks the peer to forget id. Unlike recall, every peer failure is the
++// caller's error: a lost reply may hide an applied delete.
++func (p *RecallPeer) forget(ctx context.Context, id string, hops int) (json.RawMessage, error) {
++	fail := func(reason string, status int, err error) (json.RawMessage, error) {
++		p.log.Warn("forget peer failed", "node", p.node, "reason", reason, "status", status)
++		return nil, fmt.Errorf("%w: peer %s", err, p.node)
++	}
++	body, _ := json.Marshal(map[string]string{"id": id})
++	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint+"/v1/forget", bytes.NewReader(body))
++	if err != nil {
++		return fail("request", 0, ErrValidation)
++	}
++	req.Header.Set("Authorization", "Bearer "+p.secret)
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set(RecallHopHeader, strconv.Itoa(hops+1))
++	resp, err := p.client.Do(req)
++	if err != nil {
++		return fail("transport", 0, provider.ErrIndeterminate)
++	}
++	defer resp.Body.Close()
++	switch resp.StatusCode {
++	case http.StatusOK:
++	// 400: the ID is not in the peer's form, so it is not the peer's memory.
++	case http.StatusNotFound, http.StatusBadRequest:
++		return nil, fmt.Errorf("%w: memory not found on any node", ErrNotFound)
++	case http.StatusUnauthorized, http.StatusForbidden:
++		return fail("http", resp.StatusCode, ErrForbidden)
++	default:
++		return fail("http", resp.StatusCode, provider.ErrIndeterminate)
++	}
++	var r struct {
++		Deleted bool   `json:"deleted"`
++		Hidden  bool   `json:"hidden"`
++		Node    string `json:"node,omitempty"`
++	}
++	data, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
++	if err != nil || json.Unmarshal(data, &r) != nil {
++		return fail("response", 0, provider.ErrIndeterminate)
++	}
++	if !r.Deleted && !r.Hidden { // a peer older than forget chaining
++		return nil, fmt.Errorf("%w: memory not found on any node", ErrNotFound)
++	}
++	if r.Node == "" {
++		r.Node = p.node
++	}
++	return json.Marshal(r)
++}
+diff --git a/internal/transport/recall_chain_test.go b/internal/transport/recall_chain_test.go
+new file mode 100644
+index 0000000..48d4707
+--- /dev/null
++++ b/internal/transport/recall_chain_test.go
+@@ -0,0 +1,158 @@
++package transport
++
++import (
++	"encoding/json"
++	"fmt"
++	"io"
++	"log/slog"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/pixie-sh/memory-sharing-mcp/internal/gateway"
++	"github.com/pixie-sh/memory-sharing-mcp/internal/provider"
++)
++
++func TestRecallChain(t *testing.T) {
++	const empty = `{"results":[]}`
++	const local = `{"results":[{"id":"same","memory":"local","score":0}]}`
++	const peerReply = `{"results":[{"id":"memory:same","memory":"peer result","provider":"memory","score":0.8}]}`
++	const secret = "peer-test-secret"
++	for _, tc := range []struct {
++		name, local, status string
++		minScore            float64
++		wantCalls           int32
++		wantPeer, wantWarn  bool
++	}{
++		{name: "disabled", local: empty},
++		{name: "strong", local: strings.Replace(local, `:0}`, `:0.7}`, 1), minScore: 0.5},
++		{name: "unscored", local: strings.Replace(local, `,"score":0`, ``, 1), minScore: 0.5},
++		{name: "threshold off", local: local},
++		{name: "empty", local: empty, wantCalls: 1, wantPeer: true},
++		{name: "weak", local: local, minScore: 0.5, wantCalls: 1, wantPeer: true},
++		{name: "peer empty", local: local, minScore: 0.5, status: "empty", wantCalls: 1},
++		{name: "down", local: empty, status: "down", wantWarn: true},
++		{name: "timeout", local: empty, status: "timeout", wantCalls: 1, wantWarn: true},
++		{name: "unauthorized", local: empty, status: "401", wantCalls: 1, wantWarn: true},
++		{name: "server error", local: local, minScore: 0.5, status: "500", wantCalls: 1, wantWarn: true},
++		{name: "bad response", local: empty, status: "malformed", wantCalls: 1, wantWarn: true},
++		{name: "redirect not followed", local: empty, status: "redirect", wantCalls: 1, wantWarn: true},
++		{name: "local error", local: "error"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var calls atomic.Int32
++			peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				calls.Add(1)
++				var in recallInput
++				if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Query != "private query" || in.TopK != 2 || r.Method != "POST" || r.URL.Path != "/v1/recall" || r.Header.Get(gateway.RecallHopHeader) != "1" || r.Header.Get("Authorization") != "Bearer "+secret {
++					t.Error("wrong peer request")
++				}
++				switch tc.status {
++				case "timeout":
++					<-r.Context().Done()
++				case "401":
++					w.WriteHeader(http.StatusUnauthorized)
++				case "500":
++					w.WriteHeader(http.StatusInternalServerError)
++					io.WriteString(w, "private response")
++				case "malformed":
++					io.WriteString(w, `{"results":[null]}`)
++				case "redirect":
++					http.Redirect(w, r, "/redirected", http.StatusTemporaryRedirect)
++				case "empty":
++					io.WriteString(w, empty)
++				default:
++					io.WriteString(w, peerReply)
++				}
++			}))
++			defer peer.Close()
++			if tc.status == "down" {
++				peer.Close()
++			}
++			var cfg gateway.Config
++			logs := &syncBuf{}
++			if tc.name != "disabled" {
++				timeout := 2 * time.Second
++				if tc.status == "timeout" {
++					timeout = 100 * time.Millisecond
++				}
++				var err error
++				cfg.Next, err = gateway.NewRecallPeer(peer.URL, secret, timeout, tc.minScore, slog.New(slog.NewTextHandler(logs, nil)))
++				if err != nil {
++					t.Fatal(err)
++				}
++			}
++			e := newEnvWithConfig(t, cfg, func() (json.RawMessage, error) {
++				if tc.local == "error" {
++					return nil, &provider.OpError{Msg: "BackendError"}
++				}
++				return json.RawMessage(tc.local), nil
++			})
++			status, body := e.post("/v1/recall", e.ro, `{"query":"private query","top_k":2}`)
++			if got := calls.Load(); got != tc.wantCalls {
++				t.Errorf("peer calls = %d, want %d", got, tc.wantCalls)
++			}
++			if line := logs.String(); strings.Contains(line, "level=WARN") != tc.wantWarn || strings.Contains(line, secret) || strings.Contains(line, "private") {
++				t.Errorf("unexpected peer log: %q", line)
++			}
++			if tc.local == "error" {
++				expectError(t, status, body, http.StatusUnprocessableEntity, "provider")
++				return
++			}
++			if status != http.StatusOK {
++				t.Fatalf("recall: %d %s", status, body)
++			}
++			wantLocal := strings.Replace(tc.local, `"id":"same","memory":"local"`, `"id":"memory:same","memory":"local","provider":"memory"`, 1)
++			if !tc.wantPeer {
++				if body != wantLocal {
++					t.Fatalf("got %s, want unchanged local %s", body, wantLocal)
++				}
++				return
++			}
++			node := strings.TrimPrefix(peer.URL, "http://")
++			id := "remote:" + node + ":memory:same"
++			item := fmt.Sprintf(`{"id":%q,"memory":"peer result","provider":"memory","score":0.8,"node":%q,"peer_id":"memory:same"}`, id, node)
++			want := `{"results":[` + item + `]}`
++			if tc.local != empty {
++				want = strings.Replace(wantLocal, `[{`, `[`+item+`,{`, 1)
++			}
++			if body != want {
++				t.Fatalf("got %s, want %s", body, want)
++			}
++		})
++	}
++}
++
++func TestRecallChainLoop(t *testing.T) {
++	peer := httptest.NewUnstartedServer(nil)
++	log := slog.New(slog.DiscardHandler)
++	next, err := gateway.NewRecallPeer("http://"+peer.Listener.Addr().String(), "test-peer", 2*time.Second, 0, log)
++	if err != nil {
++		t.Fatal(err)
++	}
++	e := newEnvWithConfig(t, gateway.Config{Next: next}, nil)
++	// Send peer requests back to the same gateway, without changing the hop marker.
++	h := Handler(e.g, e.ks, log)
++	peer.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		r.Header.Set("Authorization", "Bearer "+e.ro)
++		h.ServeHTTP(w, r)
++	})
++	peer.Start()
++	defer peer.Close()
++	status, body := e.post("/v1/recall", e.ro, `{"query":"loop"}`)
++	if status != http.StatusOK || body != `{"results":[]}` || e.fb.count() != 4 {
++		t.Fatalf("loop: status=%d body=%s provider calls=%d, want 4", status, body, e.fb.count())
++	}
++
++	req := httptest.NewRequest("POST", "/v1/recall", strings.NewReader(`{"query":"bad marker"}`))
++	req.Header.Set("Authorization", "Bearer "+e.ro)
++	req.Header.Set(gateway.RecallHopHeader, "bad")
++	w := httptest.NewRecorder()
++	h.ServeHTTP(w, req)
++	if w.Code != http.StatusOK || e.fb.count() != 5 {
++		t.Fatalf("malformed marker forwarded: status=%d calls=%d", w.Code, e.fb.count())
++	}
++}
+diff --git a/internal/transport/forget_chain_test.go b/internal/transport/forget_chain_test.go
+new file mode 100644
+index 0000000..f11d4c8
+--- /dev/null
++++ b/internal/transport/forget_chain_test.go
+@@ -0,0 +1,129 @@
++package transport
++
++import (
++	"encoding/json"
++	"io"
++	"log/slog"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/pixie-sh/memory-sharing-mcp/internal/gateway"
++	"github.com/pixie-sh/memory-sharing-mcp/internal/keys"
++)
++
++func TestForgetChain(t *testing.T) {
++	for _, tc := range []struct {
++		name, local, id, peer, hops string
++		noNext                      bool
++		wantStatus                  int
++		wantPeerID                  string
++	}{
++		{name: "local hit", local: `{"deleted":true,"hidden":false}`, id: "memory:m1", wantStatus: 200},
++		{name: "local miss, peer hit", local: `{}`, id: "memory:m1", peer: "ok", wantStatus: 200, wantPeerID: "memory:m1"},
++		{name: "remote id routed", local: `{}`, id: "remote:NODE:memory:p9", peer: "ok", wantStatus: 200, wantPeerID: "memory:p9"},
++		{name: "not found anywhere", local: `{}`, id: "memory:m1", peer: "404", wantStatus: 404, wantPeerID: "memory:m1"},
++		{name: "no next", local: `{}`, id: "memory:m1", noNext: true, wantStatus: 404},
++		{name: "peer forbidden", local: `{}`, id: "memory:m1", peer: "403", wantStatus: 403, wantPeerID: "memory:m1"},
++		{name: "peer down", local: `{}`, id: "memory:m1", peer: "down", wantStatus: 502},
++		{name: "hop limit", local: `{}`, id: "memory:m1", hops: "3", wantStatus: 404},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var calls atomic.Int32
++			var gotID atomic.Value
++			peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				calls.Add(1)
++				var in struct{ ID string }
++				json.NewDecoder(r.Body).Decode(&in)
++				gotID.Store(in.ID)
++				if r.URL.Path != "/v1/forget" || r.Header.Get("Authorization") != "Bearer s" {
++					t.Error("wrong peer request")
++				}
++				switch tc.peer {
++				case "404":
++					writeError(w, 404, "not_found", "x")
++				case "403":
++					writeError(w, 403, "forbidden", "x")
++				default:
++					io.WriteString(w, `{"deleted":true,"hidden":false}`)
++				}
++			}))
++			defer peer.Close()
++			if tc.peer == "down" {
++				peer.Close()
++			}
++			cfg := gateway.Config{AllowForget: true}
++			if !tc.noNext {
++				var err error
++				cfg.Next, err = gateway.NewRecallPeer(peer.URL, "s", time.Second, 0, slog.New(slog.DiscardHandler))
++				if err != nil {
++					t.Fatal(err)
++				}
++			}
++			e := newEnvWithConfig(t, cfg, func() (json.RawMessage, error) { return json.RawMessage(tc.local), nil })
++			maint, _, err := keys.Generate(e.path, "maint", keys.Maintenance)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if err := e.ks.Reload(); err != nil {
++				t.Fatal(err)
++			}
++			id := strings.Replace(tc.id, "NODE", strings.TrimPrefix(peer.URL, "http://"), 1)
++			req, _ := http.NewRequestWithContext(t.Context(), "POST", e.url+"/v1/forget", strings.NewReader(`{"id":"`+id+`"}`))
++			req.Header.Set("Authorization", "Bearer "+maint)
++			if tc.hops != "" {
++				req.Header.Set(gateway.RecallHopHeader, tc.hops)
++			}
++			status, body := do(t, req)
++			if status != tc.wantStatus {
++				t.Fatalf("status %d body %s, want %d", status, body, tc.wantStatus)
++			}
++			if tc.wantPeerID != "" && gotID.Load() != tc.wantPeerID {
++				t.Fatalf("peer got id %v, want %s", gotID.Load(), tc.wantPeerID)
++			}
++			if tc.wantPeerID == "" && calls.Load() != 0 {
++				t.Fatalf("peer called %d times", calls.Load())
++			}
++			if strings.HasPrefix(tc.id, "remote:") && e.fb.count() != 0 {
++				t.Fatal("remote id reached the local provider")
++			}
++		})
++	}
++}
++
++// A remote: id must pass the same role and allow_forget checks as a local one,
++// and must not reach the peer when refused.
++func TestForgetRemoteNeedsMaintenanceAndAllowForget(t *testing.T) {
++	var calls atomic.Int32
++	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		calls.Add(1)
++		io.WriteString(w, `{"deleted":true}`)
++	}))
++	defer peer.Close()
++	next, err := gateway.NewRecallPeer(peer.URL, "s", time.Second, 0, slog.New(slog.DiscardHandler))
++	if err != nil {
++		t.Fatal(err)
++	}
++	id := `{"id":"remote:` + strings.TrimPrefix(peer.URL, "http://") + `:memory:p9"}`
++	for _, allow := range []bool{true, false} {
++		e := newEnvWithConfig(t, gateway.Config{Next: next, AllowForget: allow}, nil)
++		maint, _, err := keys.Generate(e.path, "maint", keys.Maintenance)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if err := e.ks.Reload(); err != nil {
++			t.Fatal(err)
++		}
++		for name, tok := range map[string]string{"read-only": e.ro, "read-write": e.rw, "maintenance": maint} {
++			if status, _ := e.post("/v1/forget", tok, id); !(allow && name == "maintenance") && status != http.StatusForbidden {
++				t.Errorf("allow=%v %s: status %d, want 403", allow, name, status)
++			}
++		}
++	}
++	if n := calls.Load(); n != 1 {
++		t.Fatalf("peer calls = %d, want 1 (only maintenance with allow_forget)", n)
++	}
++}

@@ -335,6 +335,42 @@ be absolute or start with `~/`.
 | `provider_log` | `false` | Pass provider diagnostics to stderr, including the traceback of each failed operation. Off by default because they may quote memory content. |
 | `endpoint` | `http://<listen>/mcp` | Where `mcp serve` connects: https, or http on loopback. |
 | `credential_file` | none | Key file `mcp serve` reads. `$MSM_API_KEY` overrides it. |
+| `next` | none | Optional peer that `http serve` asks when recall finds nothing (or only weak matches) and when forget does not find the id locally. |
+
+For example, add this top-level field to the gateway config:
+
+```json
+{"next": {"endpoint": "https://memory.example.com", "credential_file": "~/peer.key", "timeout": "5s", "min_score": 0}}
+```
+
+Use a trusted peer: it receives the recall query and `top_k`, and the ids
+you ask it to forget. `endpoint` is
+its base URL, without `/mcp` or `/v1/recall`; use HTTPS or loopback HTTP. Use a
+key from the peer and an owner-only file (mode `0600` or `0400`). A read-only
+key chains recall only; for forget to chain too, use a maintenance key on a
+peer with `allow_forget: true`.
+`$MSM_API_KEY` does not override the peer key. The timeout defaults to `5s`.
+
+With `min_score: 0` (the default), only empty results go to the peer. A positive
+threshold also triggers fallback when the best local result has a score below
+it. If that result has no score, only empty results trigger fallback. Start at
+zero and calibrate any threshold on the local provider. Higher scores are
+assumed better; with a vector store that reports distances, keep it at zero.
+Each node waits for its peer's whole answer, including the peer's own
+fallback, so the outermost timeout bounds the chain: give nodes further down a
+shorter `timeout`. Peer results go first,
+then local results, up to `top_k`. An empty or failed peer response leaves the
+local result unchanged. A recall or forget can traverse at most three peer
+hops. remember, stats and sleep stay local.
+
+Forget tries the local store first. If the id is neither deleted nor hidden
+there, it goes to `next`, which does the same. An id from a peer result
+(`remote:<node>:<id>`) skips the local store and goes straight down the chain.
+If no node has the memory, forget returns `404 not_found`. Unlike recall, peer
+failures are errors: `403` if the peer key may not forget, `502
+indeterminate` if the peer is down or times out (the delete may have
+happened). Stores that began as a copy share ids, so a local miss can delete
+the peer's copy.
 
 ## API keys
 
@@ -351,6 +387,21 @@ memory-sharing-mcp mcp keys revoke <key-id>
 | remember | no | yes | yes |
 | forget | no | no | only with `allow_forget` |
 | sleep (consolidate) | no | no | only with `allow_sleep` |
+
+Deleting memories is off by default. A read-write key gets
+`forbidden: role read-write may not forget`, and so does a maintenance key
+until the service's config sets `"allow_forget": true`. To let an agent delete
+wrong memories, on the machine that runs `http serve`:
+
+1. Set `"allow_forget": true` in its config and restart the service.
+2. Create a key for that agent: `memory-sharing-mcp mcp keygen --name <agent> --role maintenance`.
+3. Point the agent's `credential_file` at the new key file, then revoke its old
+   key with `mcp keys revoke <id>`.
+
+A maintenance key can also recall and remember, so it can replace the agent's
+read-write key. With `next` set, forget follows the chain (see `next` above);
+the `next` key must then be a maintenance key on the peer. Mnemosyne memories consolidated by `sleep`
+cannot be deleted; forget hides them instead (`"hidden": true`).
 
 - The registry stores only SHA-256 hashes. A secret cannot be printed again; to
   rotate, create a new key, update clients, then revoke the old one.
@@ -583,7 +634,7 @@ curl -s -H "Authorization: Bearer $KEY" -d '{"query":"deploy steps","top_k":5}' 
 | --- | --- |
 | recall | `query` (required, ≤ 4096 bytes), `top_k` (1–50, default 5) |
 | remember | `content` (required, ≤ 32 KiB), `source` (≤ 64 bytes; default: key name, or `gateway` for an unnamed key), `importance` (0–1, default 0.5) |
-| forget | `id`, as returned by recall or remember |
+| forget | `id`, as returned by recall or remember (local or `remote:`) |
 | stats, sleep | none |
 
 Results are the same whichever store is behind the gateway. They follow
@@ -599,17 +650,19 @@ mem0 results reads them unchanged:
 {"results": [{"id": "mnemosyne:9c1e...", "memory": "...", "event": "ADD", "provider": "mnemosyne"}]}
 // forget: deleted, or hidden (kept but never recalled) where the store
 // cannot delete it, such as Mnemosyne memories consolidated by sleep;
-// both false when the id is not found
-{"deleted": true, "hidden": false}
+// a 404 not_found error when no node has the id; "node" names the peer
+// that deleted it, when not this one
+{"deleted": true, "hidden": false, "node": "memory.example.com"}
 // stats, sleep: each provider's own report, keyed by provider
 {"providers": {"mnemosyne": {...}}}
 ```
 
-- IDs carry their provider as a prefix.
+- Local IDs carry their provider as a prefix. Peer results have `node`, the
+  original `peer_id`, and a namespaced `id` that forget routes to that peer.
 - `agent_id` is the API key that wrote the memory, where the store records it.
 - Store-specific fields go in `metadata`.
-- Fields a store does not have are omitted. There is no `score` yet, because
-  scores from different stores are not comparable.
+- Optional `score` is Mnemosyne's hybrid ranking score or mem0's search score,
+  when available. It is not a probability or comparable across nodes or providers.
 
 Errors are `{"error": "<class>", "message": "..."}`:
 
@@ -618,6 +671,7 @@ Errors are `{"error": "<class>", "message": "..."}`:
 | 400 | `validation` |
 | 401 | `unauthorized` |
 | 403 | `forbidden` |
+| 404 | `not_found` |
 | 413 | `too_large` |
 | 422 | `provider` |
 | 429 | `busy` |

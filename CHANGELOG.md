@@ -9,6 +9,11 @@ also lists the pull requests and commits it contains.
 
 ### Added
 
+- Optional `next` peer for recall fallback on empty or low-scoring local
+  results. Peer failures leave local results unchanged. Recall includes
+  provider scores when available and identifies peer results by origin.
+  Forget follows the same chain when the id is not found locally, or when it
+  is a peer result's `remote:` id.
 - Landing page, `docs/index.html`, for GitHub Pages.
 - Caller nickname in the service log: `mcp serve --caller NAME` (or
   `MSM_CALLER`), or an `X-Caller` header on HTTP, adds `caller` to each `call`
@@ -27,6 +32,9 @@ also lists the pull requests and commits it contains.
   from other machines.
 
 ### Changed
+
+- Forget of an id no node has returns `404 not_found` instead of
+  `{"deleted": false, "hidden": false}`.
 
 - The Python child-process runner moved out of the Mnemosyne provider into
   `internal/provider/pyproc`, which both providers use. No behavior change

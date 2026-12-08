@@ -159,6 +159,17 @@ func report(stderr io.Writer, err error) int {
 // httpServe owns the canonical store for the life of the process: it holds the
 // lock, runs the one provider, and serves HTTP until a signal arrives.
 func httpServe(ctx context.Context, cfg config, log *slog.Logger, providerOut io.Writer) error {
+	gcfg := gateway.Config{Provider: cfg.Provider, AllowForget: cfg.AllowForget, AllowSleep: cfg.AllowSleep}
+	if n := cfg.Next; n != nil {
+		secret, err := credentialFromFile(n.CredentialFile)
+		if err != nil {
+			return fmt.Errorf("next credential: %w", err)
+		}
+		gcfg.Next, err = gateway.NewRecallPeer(n.Endpoint, secret, n.timeout, n.MinScore, log)
+		if err != nil {
+			return err
+		}
+	}
 	providerStderr := io.Discard
 	if cfg.ProviderLog {
 		providerStderr = providerOut
@@ -229,7 +240,7 @@ func httpServe(ctx context.Context, cfg config, log *slog.Logger, providerOut io
 		return err
 	}
 	ln.Close()
-	g, err := gateway.New(ctx, gateway.Config{Provider: cfg.Provider, AllowForget: cfg.AllowForget, AllowSleep: cfg.AllowSleep}, start, ks)
+	g, err := gateway.New(ctx, gcfg, start, ks)
 	if err != nil {
 		return err
 	}
@@ -340,7 +351,11 @@ func credential(cfg config) (string, error) {
 	if cfg.CredentialFile == "" {
 		return "", errors.New("no API key: set MSM_API_KEY or credential_file in the config file")
 	}
-	f, err := os.Open(cfg.CredentialFile)
+	return credentialFromFile(cfg.CredentialFile)
+}
+
+func credentialFromFile(path string) (string, error) {
+	f, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
@@ -349,7 +364,7 @@ func credential(cfg config) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := keys.OwnerOnly(fi, "credential file "+cfg.CredentialFile, 0o600); err != nil {
+	if err := keys.OwnerOnly(fi, "credential file "+path, 0o600); err != nil {
 		return "", err
 	}
 	b, err := io.ReadAll(f)
@@ -358,7 +373,7 @@ func credential(cfg config) (string, error) {
 	}
 	s := strings.TrimSpace(string(b))
 	if s == "" {
-		return "", fmt.Errorf("credential file %s is empty", cfg.CredentialFile)
+		return "", fmt.Errorf("credential file %s is empty", path)
 	}
 	return s, nil
 }
