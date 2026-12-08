@@ -8,9 +8,11 @@ readiness or a startup failure. Validation and policy live in the Go gateway;
 this script maps each request to one Mnemosyne call.
 """
 import json
+import math
 import os
 import sys
 import traceback
+from numbers import Real
 
 # Keep the protocol stream private: library prints (Python or C level) go to stderr.
 out = os.fdopen(os.dup(1), "w", buffering=1, encoding="utf-8")
@@ -35,12 +37,15 @@ db_path = os.path.join(data_dir, "mnemosyne.db")
 if not data_dir or (MODE != "create" and not os.path.isfile(db_path)):
     fail(f"database not found: {db_path}")
 
-import mnemosyne  # noqa: E402
+# mnemosyne ships in the configured uv environment, not this analysis env;
+# a missing or wrong version fails startup below.
+import mnemosyne  # noqa: E402  # pyright: ignore[reportMissingImports]
 
-if mnemosyne.__version__ != expected_version:
-    fail(f"mnemosyne-memory {mnemosyne.__version__} found, {expected_version} required")
+found_version = mnemosyne.__version__  # pyright: ignore[reportAttributeAccessIssue]
+if found_version != expected_version:
+    fail(f"mnemosyne-memory {found_version} found, {expected_version} required")
 
-from mnemosyne.core.memory import Mnemosyne  # noqa: E402
+from mnemosyne.core.memory import Mnemosyne  # noqa: E402  # pyright: ignore[reportMissingImports]
 
 reader = Mnemosyne(session_id=SESSION, db_path=db_path)
 writers = {}
@@ -66,7 +71,8 @@ def remember(a):
 
 
 def item(r):
-    # The contract's fields (provider.Memory, mem0 names); scoring internals stay here.
+    # Keep the final rank score, not the individual scoring components.
+    score = r.get("score")
     meta = {k: r[k] for k in ("source", "importance") if r.get(k) is not None}
     # recall cuts content to 500 characters; get() is a pure read of the whole memory,
     # needed only when the cut may have happened.
@@ -74,6 +80,7 @@ def item(r):
     return {
         "id": r["id"],
         "memory": full["content"] if full else r["content"],
+        "score": float(score) if isinstance(score, Real) and not isinstance(score, bool) and math.isfinite(score) else None,
         "created_at": r.get("timestamp"),
         "agent_id": r.get("author_id"),
         "metadata": meta,
@@ -101,7 +108,7 @@ OPS = {
     "sleep": lambda a: reader.sleep(),
 }
 
-send({"id": 0, "ok": True, "result": {"version": mnemosyne.__version__}})
+send({"id": 0, "ok": True, "result": {"version": found_version}})
 
 for line in sys.stdin:
     req_id = 0

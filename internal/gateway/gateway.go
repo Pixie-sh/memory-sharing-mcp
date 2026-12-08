@@ -30,6 +30,7 @@ var (
 	ErrBusy         = errors.New("gateway busy")
 	ErrUnavailable  = provider.ErrUnavailable
 	ErrShuttingDown = errors.New("gateway shutting down")
+	ErrNotFound     = errors.New("not found")
 )
 
 // Op is one memory operation. Only the types below implement it.
@@ -41,6 +42,7 @@ type Op interface {
 type Recall struct {
 	Query string
 	TopK  int
+	Hops  int // inbound peer hops; negative disables forwarding
 }
 
 // Remember stores a memory. Source defaults to the key name; Importance to 0.5.
@@ -52,8 +54,12 @@ type Remember struct {
 
 type Stats struct{}
 
-// Forget deletes one memory by ID.
-type Forget struct{ ID string }
+// Forget deletes one memory by ID. A local miss, or a "remote:<node>:<id>" ID,
+// goes to the next peer; Hops is as in Recall.
+type Forget struct {
+	ID   string
+	Hops int
+}
 
 type Sleep struct{}
 
@@ -91,6 +97,7 @@ type Config struct {
 	MaxRestarts  int
 	AllowForget  bool
 	AllowSleep   bool
+	Next         *RecallPeer
 
 	restartBase time.Duration
 }
@@ -220,6 +227,9 @@ func (g *Gateway) giveUp() {
 // Do validates and authorizes op, then waits for its result. If ctx ends first,
 // Do returns ctx.Err(); a job already queued is still run or skipped, never requeued.
 func (g *Gateway) Do(ctx context.Context, key keys.Key, op Op) (json.RawMessage, error) {
+	if f, ok := op.(Forget); ok && strings.HasPrefix(f.ID, "remote:") {
+		return g.forgetRemote(key, ctx, f)
+	}
 	args, err := prepare(key, op, g.cfg.Provider)
 	if err != nil {
 		return nil, err
@@ -240,10 +250,57 @@ func (g *Gateway) Do(ctx context.Context, key keys.Key, op Op) (json.RawMessage,
 		if r.err != nil {
 			return nil, r.err
 		}
-		return contract(g.cfg.Provider, op, r.raw)
+		if f, ok := op.(Forget); ok {
+			return g.forgetMiss(ctx, key, f, r.raw)
+		}
+		return g.contract(ctx, op, r.raw)
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+// forgetMiss returns a local delete or hide, and otherwise asks the next peer.
+func (g *Gateway) forgetMiss(ctx context.Context, key keys.Key, f Forget, raw json.RawMessage) (json.RawMessage, error) {
+	var res struct{ Deleted, Hidden bool }
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return nil, &provider.OpError{Msg: "InvalidResult: " + err.Error()}
+	}
+	if res.Deleted || res.Hidden {
+		return raw, nil
+	}
+	// The local call can take a while; a key revoked during it must not spend the
+	// peer's maintenance key.
+	if k, ok := g.keys.Active(key.ID); !ok || !permitted(g.cfg, k.Role, "forget") {
+		return nil, fmt.Errorf("%w: key %s no longer permits forget", ErrForbidden, key.ID)
+	}
+	return g.forgetNext(ctx, f.ID, f.Hops)
+}
+
+// forgetRemote routes a peer result's ID without touching the local store.
+func (g *Gateway) forgetRemote(key keys.Key, ctx context.Context, f Forget) (json.RawMessage, error) {
+	// Node names may contain ':' (host:port), so match the known peer as a prefix.
+	rest := strings.TrimPrefix(f.ID, "remote:")
+	if !strings.Contains(rest, ":") || strings.HasPrefix(rest, ":") || strings.HasSuffix(rest, ":") || len(f.ID) > 512 || !utf8.ValidString(f.ID) {
+		return nil, invalid("id must be remote:<node>:<id>")
+	}
+	if !permitted(g.cfg, key.Role, "forget") {
+		return nil, fmt.Errorf("%w: role %s may not forget", ErrForbidden, key.Role)
+	}
+	id := f.ID
+	if n := g.cfg.Next; n != nil {
+		if peerID, ok := strings.CutPrefix(rest, n.node+":"); ok && peerID != "" {
+			id = peerID // the peer's own ID; nodes further on get it unchanged
+		}
+	}
+	return g.forgetNext(ctx, id, f.Hops)
+}
+
+func (g *Gateway) forgetNext(ctx context.Context, id string, hops int) (json.RawMessage, error) {
+	n := g.cfg.Next
+	if n == nil || hops < 0 || hops >= maxRecallHops {
+		return nil, fmt.Errorf("%w: memory not found on any node", ErrNotFound)
+	}
+	return n.forget(ctx, id, hops)
 }
 
 // contract turns a provider result into the client contract, which follows mem0's
@@ -251,24 +308,29 @@ func (g *Gateway) Do(ctx context.Context, key keys.Key, op Op) (json.RawMessage,
 // reports {results: [{id, memory, event: "ADD"}]}, and stats and sleep are keyed
 // by provider name. A result that does not match the provider contract is an
 // *OpError; the operation itself did complete.
-func contract(name string, op Op, raw json.RawMessage) (json.RawMessage, error) {
+func (g *Gateway) contract(ctx context.Context, op Op, raw json.RawMessage) (json.RawMessage, error) {
+	name := g.cfg.Provider
 	bad := func(err error) (json.RawMessage, error) {
 		return nil, &provider.OpError{Msg: "InvalidResult: " + err.Error()}
 	}
 	switch o := op.(type) {
 	case Recall:
-		var r struct{ Results []provider.Memory }
-		if err := json.Unmarshal(raw, &r); err != nil {
+		// Decode only provider fields; origin and remote IDs are gateway-owned.
+		var local struct{ Results []provider.Memory }
+		if err := json.Unmarshal(raw, &local); err != nil {
 			return bad(err)
 		}
-		if r.Results == nil {
-			r.Results = []provider.Memory{}
+		r := recallResult{Results: make([]recallMemory, 0, len(local.Results))}
+		for _, m := range local.Results {
+			m.ID = name + ":" + m.ID
+			m.Provider = name
+			r.Results = append(r.Results, recallMemory{Memory: m})
 		}
-		for i := range r.Results {
-			r.Results[i].ID = name + ":" + r.Results[i].ID
-			r.Results[i].Provider = name
+		// Call the peer after the provider job has finished, outside its queue.
+		if next := g.cfg.Next; next != nil {
+			r.Results = next.fallback(ctx, o, r.Results)
 		}
-		return json.Marshal(map[string]any{"results": r.Results})
+		return json.Marshal(r)
 	case Remember:
 		var r struct{ ID string }
 		if err := json.Unmarshal(raw, &r); err != nil {

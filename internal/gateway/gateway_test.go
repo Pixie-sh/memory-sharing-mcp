@@ -207,7 +207,9 @@ func TestPermissions(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(fmt.Sprintf("%s_%s_%v", tt.key.Role, tt.op.name(), tt.cfg.AllowForget), func(t *testing.T) {
-			f := &fake{}
+			f := &fake{call: func(context.Context, string, any) (json.RawMessage, error) {
+				return json.RawMessage(`{"deleted":true}`), nil
+			}}
 			g, _ := open(t, tt.cfg, allKeys(), f)
 			_, err := g.Do(context.Background(), tt.key, tt.op)
 			if tt.want && err != nil {
@@ -223,7 +225,9 @@ func TestPermissions(t *testing.T) {
 func TestValidation(t *testing.T) {
 	nan, inf, neg, over := math.NaN(), math.Inf(1), -0.1, 1.1
 	zero, one := 0.0, 1.0
-	f := &fake{}
+	f := &fake{call: func(context.Context, string, any) (json.RawMessage, error) {
+		return json.RawMessage(`{"deleted":true}`), nil
+	}}
 	g, _ := open(t, Config{AllowForget: true}, allKeys(), f)
 	ctx := context.Background()
 
@@ -697,6 +701,7 @@ func TestNotReadyAfterShutdown(t *testing.T) {
 }
 
 func TestContractShapesResults(t *testing.T) {
+	g := Gateway{cfg: Config{Provider: "mnemosyne"}}
 	imp := 0.9
 	for _, tc := range []struct {
 		op        Op
@@ -710,13 +715,13 @@ func TestContractShapesResults(t *testing.T) {
 		{Stats{}, `{"total":1}`, `{"providers":{"mnemosyne":{"total":1}}}`},
 		{Forget{ID: "mnemosyne:m1"}, `{"deleted":true}`, `{"deleted":true}`},
 	} {
-		got, err := contract("mnemosyne", tc.op, json.RawMessage(tc.raw))
+		got, err := g.contract(t.Context(), tc.op, json.RawMessage(tc.raw))
 		if err != nil || string(got) != tc.want {
 			t.Errorf("%T %s: got %s, %v; want %s", tc.op, tc.raw, got, err, tc.want)
 		}
 	}
 	var opErr *provider.OpError
-	if _, err := contract("mnemosyne", Recall{}, json.RawMessage(`{"results":"nope"}`)); !errors.As(err, &opErr) {
+	if _, err := g.contract(t.Context(), Recall{}, json.RawMessage(`{"results":"nope"}`)); !errors.As(err, &opErr) {
 		t.Errorf("malformed recall: err = %v, want *OpError", err)
 	}
 }

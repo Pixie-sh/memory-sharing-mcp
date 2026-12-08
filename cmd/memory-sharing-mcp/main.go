@@ -25,6 +25,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/pixie-sh/memory-sharing-mcp/internal/gateway"
 	"github.com/pixie-sh/memory-sharing-mcp/internal/keys"
+	"github.com/pixie-sh/memory-sharing-mcp/internal/provider/mem0"
 	"github.com/pixie-sh/memory-sharing-mcp/internal/provider/mnemosyne"
 	"github.com/pixie-sh/memory-sharing-mcp/internal/transport"
 )
@@ -72,9 +73,12 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return 0
 	}
 	// For scripts/setup.sh, so the install it offers matches the version the backend requires.
-	if len(rest) == 2 && rest[0] == "version" && rest[1] == "mnemosyne" {
-		fmt.Fprintln(stdout, mnemosyne.TestedVersion)
-		return 0
+	if len(rest) == 2 && rest[0] == "version" {
+		tested := map[string]string{"mnemosyne": mnemosyne.TestedVersion, "mem0": mem0.TestedVersion}
+		if v, ok := tested[rest[1]]; ok {
+			fmt.Fprintln(stdout, v)
+			return 0
+		}
 	}
 	var cmd string
 	var cargs []string
@@ -155,6 +159,17 @@ func report(stderr io.Writer, err error) int {
 // httpServe owns the canonical store for the life of the process: it holds the
 // lock, runs the one provider, and serves HTTP until a signal arrives.
 func httpServe(ctx context.Context, cfg config, log *slog.Logger, providerOut io.Writer) error {
+	gcfg := gateway.Config{Provider: cfg.Provider, AllowForget: cfg.AllowForget, AllowSleep: cfg.AllowSleep}
+	if n := cfg.Next; n != nil {
+		secret, err := credentialFromFile(n.CredentialFile)
+		if err != nil {
+			return fmt.Errorf("next credential: %w", err)
+		}
+		gcfg.Next, err = gateway.NewRecallPeer(n.Endpoint, secret, n.timeout, n.MinScore, log)
+		if err != nil {
+			return err
+		}
+	}
 	providerStderr := io.Discard
 	if cfg.ProviderLog {
 		providerStderr = providerOut
@@ -164,6 +179,9 @@ func httpServe(ctx context.Context, cfg config, log *slog.Logger, providerOut io
 		return err
 	}
 	if err := checkStore(db); err != nil {
+		return err
+	}
+	if err := checkInstall(ctx, cfg); err != nil {
 		return err
 	}
 	canon, err := filepath.EvalSymlinks(db)
@@ -222,7 +240,7 @@ func httpServe(ctx context.Context, cfg config, log *slog.Logger, providerOut io
 		return err
 	}
 	ln.Close()
-	g, err := gateway.New(ctx, gateway.Config{Provider: cfg.Provider, AllowForget: cfg.AllowForget, AllowSleep: cfg.AllowSleep}, start, ks)
+	g, err := gateway.New(ctx, gcfg, start, ks)
 	if err != nil {
 		return err
 	}
@@ -291,6 +309,9 @@ func storeInit(ctx context.Context, cfg config, stdout, stderr io.Writer) error 
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	if err := checkInstall(ctx, cfg); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(db), 0o700); err != nil {
 		return err
 	}
@@ -330,7 +351,11 @@ func credential(cfg config) (string, error) {
 	if cfg.CredentialFile == "" {
 		return "", errors.New("no API key: set MSM_API_KEY or credential_file in the config file")
 	}
-	f, err := os.Open(cfg.CredentialFile)
+	return credentialFromFile(cfg.CredentialFile)
+}
+
+func credentialFromFile(path string) (string, error) {
+	f, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
@@ -339,7 +364,7 @@ func credential(cfg config) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := keys.OwnerOnly(fi, "credential file "+cfg.CredentialFile, 0o600); err != nil {
+	if err := keys.OwnerOnly(fi, "credential file "+path, 0o600); err != nil {
 		return "", err
 	}
 	b, err := io.ReadAll(f)
@@ -348,7 +373,7 @@ func credential(cfg config) (string, error) {
 	}
 	s := strings.TrimSpace(string(b))
 	if s == "" {
-		return "", fmt.Errorf("credential file %s is empty", cfg.CredentialFile)
+		return "", fmt.Errorf("credential file %s is empty", path)
 	}
 	return s, nil
 }

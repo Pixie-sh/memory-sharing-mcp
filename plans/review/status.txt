@@ -1,0 +1,32 @@
+ M CHANGELOG.md
+ M README.md
+ M cmd/memory-sharing-mcp/config.go
+ M cmd/memory-sharing-mcp/main.go
+ M cmd/memory-sharing-mcp/main_test.go
+ M internal/gateway/gateway.go
+ M internal/gateway/gateway_test.go
+ M internal/provider/mem0/mem0.py
+ M internal/provider/mnemosyne/mnemosyne.py
+ M internal/provider/provider.go
+ M internal/transport/http.go
+ M internal/transport/http_test.go
+ M internal/transport/mcp.go
+?? internal/gateway/peer.go
+?? internal/transport/forget_chain_test.go
+?? internal/transport/recall_chain_test.go
+?? plans/
+
+ CHANGELOG.md                             |  8 ++++
+ README.md                                | 63 ++++++++++++++++++++++---
+ cmd/memory-sharing-mcp/config.go         | 26 ++++++++++
+ cmd/memory-sharing-mcp/main.go           | 23 +++++++--
+ cmd/memory-sharing-mcp/main_test.go      | 34 ++++++++++++++
+ internal/gateway/gateway.go              | 81 +++++++++++++++++++++++++++-----
+ internal/gateway/gateway_test.go         | 13 +++--
+ internal/provider/mem0/mem0.py           |  5 +-
+ internal/provider/mnemosyne/mnemosyne.py |  6 ++-
+ internal/provider/provider.go            |  1 +
+ internal/transport/http.go               | 22 ++++++++-
+ internal/transport/http_test.go          |  7 ++-
+ internal/transport/mcp.go                |  4 +-
+ 13 files changed, 261 insertions(+), 32 deletions(-)

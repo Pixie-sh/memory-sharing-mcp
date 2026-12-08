@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -131,7 +132,24 @@ func rest[In any](g *gateway.Gateway, ks *keys.Set, log *slog.Logger, name strin
 			logCall(log, "rest", name, key.ID, caller, class, start)
 			return
 		}
-		raw, err := g.Do(r.Context(), key, mk(in))
+		op := mk(in)
+		hops := 0
+		if vals := r.Header.Values(gateway.RecallHopHeader); len(vals) != 0 {
+			n, err := strconv.Atoi(vals[0])
+			if len(vals) != 1 || err != nil || n < 0 {
+				n = -1 // malformed hop markers never restart the chain
+			}
+			hops = n
+		}
+		switch o := op.(type) {
+		case gateway.Recall:
+			o.Hops = hops
+			op = o
+		case gateway.Forget:
+			o.Hops = hops
+			op = o
+		}
+		raw, err := g.Do(r.Context(), key, op)
 		if err != nil {
 			class, status, msg := outcome(err)
 			writeError(w, status, class, msg)
@@ -167,6 +185,8 @@ func outcome(err error) (class string, status int, msg string) {
 	switch {
 	case errors.Is(err, gateway.ErrValidation):
 		return "validation", http.StatusBadRequest, err.Error()
+	case errors.Is(err, gateway.ErrNotFound):
+		return "not_found", http.StatusNotFound, err.Error()
 	case errors.Is(err, gateway.ErrForbidden):
 		return "forbidden", http.StatusForbidden, err.Error()
 	case errors.Is(err, gateway.ErrBusy):
