@@ -27,6 +27,7 @@ import (
 	"github.com/pixie-sh/memory-sharing-mcp/internal/keys"
 	"github.com/pixie-sh/memory-sharing-mcp/internal/provider/mem0"
 	"github.com/pixie-sh/memory-sharing-mcp/internal/provider/mnemosyne"
+	"github.com/pixie-sh/memory-sharing-mcp/internal/replica"
 	"github.com/pixie-sh/memory-sharing-mcp/internal/transport"
 )
 
@@ -42,9 +43,14 @@ commands:
   store init
   http serve
   mcp serve [--caller NAME]    NAME (default $MSM_CALLER) labels this agent's calls in the service log
-  mcp keygen [--name N] [--role read-only|read-write|maintenance] [--print]
+  mcp keygen [--name N] [--role read-only|read-write|maintenance|sync] [--print]
   mcp keys list
   mcp keys revoke <id>
+  sync status                  replication checkpoints (master only)
+  sync conflicts [--all]       flagged changes awaiting a decision
+  sync decide <id> local|remote|retry|dismiss
+                               record a decision; the next sync run applies it
+  sync reset                   forget cursors and peer identities (flags are kept)
 `
 
 func main() {
@@ -94,7 +100,8 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	switch cmd {
 	case "uninstall":
 		return uninstall(cargs, stdout, stderr)
-	case "install", "store init", "http serve", "mcp serve", "mcp keygen", "mcp keys":
+	case "install", "store init", "http serve", "mcp serve", "mcp keygen", "mcp keys",
+		"sync status", "sync conflicts", "sync decide", "sync reset":
 	default:
 		fmt.Fprintf(stderr, "unknown command %q\n", cmd)
 		fmt.Fprint(stderr, usageText)
@@ -143,6 +150,8 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return report(stderr, mcpServe(ctx, cfg, caller, log))
 	case "mcp keygen":
 		return keygen(cargs, cfg, stdout, stderr)
+	case "sync status", "sync conflicts", "sync decide", "sync reset":
+		return syncCmd(cmd, cargs, cfg, stdout, stderr)
 	default:
 		return keysCmd(cargs, cfg, stdout, stderr)
 	}
@@ -160,6 +169,27 @@ func report(stderr io.Writer, err error) int {
 // lock, runs the one provider, and serves HTTP until a signal arrives.
 func httpServe(ctx context.Context, cfg config, log *slog.Logger, providerOut io.Writer) error {
 	gcfg := gateway.Config{Provider: cfg.Provider, AllowForget: cfg.AllowForget, AllowSleep: cfg.AllowSleep}
+	if s := cfg.SyncServer; s != nil {
+		gcfg.SyncServer, gcfg.SyncAcceptDeletes, gcfg.SyncTimeout = true, s.AcceptDeletes, s.applyTimeout
+		gcfg.SyncLastWriterWins = s.Policy == "last_writer_wins"
+	}
+	var syncRemotes []*replica.Remote
+	if s := cfg.Sync; s != nil {
+		if cfg.Provider != "mnemosyne" {
+			return fmt.Errorf("sync supports provider mnemosyne only, not %q", cfg.Provider)
+		}
+		for _, p := range s.Peers {
+			secret, err := credentialFromFile(p.CredentialFile)
+			if err != nil {
+				return fmt.Errorf("sync credential: %w", err)
+			}
+			rm, err := replica.NewRemote(p.Endpoint, secret, s.timeout)
+			if err != nil {
+				return err
+			}
+			syncRemotes = append(syncRemotes, rm)
+		}
+	}
 	if n := cfg.Next; n != nil {
 		secret, err := credentialFromFile(n.CredentialFile)
 		if err != nil {
@@ -261,6 +291,40 @@ func httpServe(ctx context.Context, cfg config, log *slog.Logger, providerOut io
 	}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(ln) }()
+	// stopSync cancels the sync loop and waits for it, so no run outlives the
+	// gateway it replicates through.
+	stopSync := func() {}
+	if s := cfg.Sync; s != nil {
+		sdb, err := replica.OpenDB(syncDBPath(cfg))
+		if err != nil {
+			return errors.Join(err, srv.Close(), g.Shutdown(context.Background()))
+		}
+		defer sdb.Close()
+		opt := replica.Options{Direction: s.Direction, Policy: s.Policy, Deletes: s.PropagateDeletes, History: s.History, Batch: s.BatchSize, Retries: s.Retries}
+		group := replica.NewGroup(sdb, g, syncRemotes, opt, log)
+		// SIGUSR1 starts a run now, whatever the interval.
+		usr1 := make(chan os.Signal, 1)
+		signal.Notify(usr1, syscall.SIGUSR1)
+		trigger := make(chan struct{}, 1)
+		sctx, cancelSync := context.WithCancel(ctx)
+		go func() {
+			for {
+				select {
+				case <-sctx.Done():
+					return
+				case <-usr1:
+					select {
+					case trigger <- struct{}{}:
+					default:
+					}
+				}
+			}
+		}()
+		loopDone := make(chan struct{})
+		go func() { defer close(loopDone); group.Loop(sctx, s.interval, s.OnStart, trigger) }()
+		log.Info("sync master", "peers", len(syncRemotes), "interval", s.interval.String(), "direction", s.Direction, "policy", s.Policy)
+		stopSync = func() { signal.Stop(usr1); cancelSync(); <-loopDone }
+	}
 	log.Info("http serve started", "listen", ln.Addr().String(), "provider", cfg.Provider, "store", canon, "version", version)
 
 	var serveErr error
@@ -273,6 +337,7 @@ func httpServe(ctx context.Context, cfg config, log *slog.Logger, providerOut io
 		log.Error("provider restarts exhausted; exiting for the service manager to restart")
 	}
 	log.Info("http serve stopping")
+	stopSync()
 	sctx, cancelS := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancelS()
 	if err := srv.Shutdown(sctx); err != nil {
@@ -384,7 +449,7 @@ func keygen(args []string, cfg config, stdout, stderr io.Writer) int {
 	fset := flag.NewFlagSet("mcp keygen", flag.ContinueOnError)
 	fset.SetOutput(stderr)
 	name := fset.String("name", "", "optional label, at most 64 bytes, printable")
-	role := fset.String("role", string(keys.ReadWrite), "read-only, read-write, or maintenance")
+	role := fset.String("role", string(keys.ReadWrite), "read-only, read-write, maintenance, or sync")
 	printOnly := fset.Bool("print", false, "print the secret to stdout instead of saving a credential file")
 	if err := fset.Parse(args); err != nil {
 		return 2

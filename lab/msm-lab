@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# In-container helper for the lab (run through lab.sh).
+#   remember TEXT | recall QUERY [TOP_K] | memories | seed
+#   edit ID TEXT        change a memory behind the gateway's back (makes conflicts)
+#   status | conflicts [--all] | decide ID local|remote|retry|dismiss | reset
+set -euo pipefail
+S=/lab/state
+db=$S/store/mnemosyne.db
+post() {
+	curl -sS -H "Authorization: Bearer $(cat $S/rw.key)" -H 'Content-Type: application/json' \
+		-H 'X-Caller: lab' --data-binary "$2" "http://127.0.0.1:8790$1"
+	echo
+}
+cmd=${1:-}
+shift || true
+case $cmd in
+remember) post /v1/remember "$(jq -n --arg c "$1" '{content: $c}')" ;;
+recall) post /v1/recall "$(jq -n --arg q "$1" --argjson k "${2:-5}" '{query: $q, top_k: $k}')" | jq . ;;
+memories) sqlite3 -box "$db" "SELECT id, substr(content, 1, 60) AS content, author_id FROM working_memory WHERE session_id = 'default' ORDER BY timestamp" ;;
+seed)
+	[ -f $S/seeded ] && { echo "already seeded"; exit 0; }
+	while IFS= read -r line; do
+		[ -n "$line" ] && post /v1/remember "$(jq -n --arg c "$line" '{content: $c}')" >/dev/null
+	done <"/lab/seeds/$NODE.txt"
+	touch $S/seeded
+	echo "seeded $(grep -c . "/lab/seeds/$NODE.txt") memories"
+	;;
+edit) sqlite3 "$db" "UPDATE working_memory SET content = '${2//\'/\'\'}' WHERE id = '${1//\'/}'" ;;
+status | conflicts | decide | reset) memory-sharing-mcp --config $S/config.json sync "$cmd" "$@" ;;
+*) sed -n '2,6p' "$0"; exit 2 ;;
+esac

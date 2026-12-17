@@ -9,6 +9,23 @@ also lists the pull requests and commits it contains.
 
 ### Added
 
+- Replication between Mnemosyne gateways (`sync.peers` on the master,
+  `sync_server` on each peer), built on Mnemosyne's change log. Only the
+  configured session is sent; scope and author are kept. Conflicts are
+  decided by event ancestry, not clocks. Cursors are anchored to events, so a
+  restored store stops the run; `sync reset` replays in full. The interval
+  is configurable (default `1h`, `"0"` for on demand via `SIGUSR1`), and
+  `sync_server.policy` caps the policy a master may ask for. A Docker lab with
+  five devices is in `lab/`. The master
+  keeps cursors and flagged changes in `<state_dir>/sync.db`; concurrent
+  edits are flagged for a human (`sync conflicts`, `sync decide`) or settled
+  by `last_writer_wins`. Deletions stay local unless both sides opt in.
+  Applying a batch refuses other work with `429 sync_in_progress`.
+- `sync` key role, limited to `/v1/sync/*`.
+- Chained recall and forget never return to a gateway already visited
+  (`X-MSM-Visited`), so two gateways can chain to each other. A peer result
+  identical to a local one (same id and content) is dropped.
+
 - Optional `next` peer for recall fallback on empty or low-scoring local
   results. Peer failures leave local results unchanged. Recall includes
   provider scores when available and identifies peer results by origin.

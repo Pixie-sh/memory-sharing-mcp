@@ -1,0 +1,3 @@
+Linux workstation: GPU jobs run on the GX10 cluster, node1 for the default model.
+The CI runner uses Go 1.26 and runs go test -race on every push.
+Team decision: SQLite is the default store for local tools.
