@@ -1,0 +1,3 @@
+Home server: backups run nightly with restic to the NAS at 02:00.
+The NAS share for photos is read-only for guests.
+Docker images for home services are pinned by digest.

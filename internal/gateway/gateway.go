@@ -30,6 +30,9 @@ var (
 	ErrBusy         = errors.New("gateway busy")
 	ErrUnavailable  = provider.ErrUnavailable
 	ErrShuttingDown = errors.New("gateway shutting down")
+	ErrNotFound     = errors.New("not found")
+	// ErrSyncInProgress rejects work while a replication batch is being applied.
+	ErrSyncInProgress = errors.New("sync in progress")
 )
 
 // Op is one memory operation. Only the types below implement it.
@@ -41,6 +44,9 @@ type Op interface {
 type Recall struct {
 	Query string
 	TopK  int
+	Hops  int // inbound peer hops; negative disables forwarding
+	// Visited holds the node IDs the request already passed through.
+	Visited []string
 }
 
 // Remember stores a memory. Source defaults to the key name; Importance to 0.5.
@@ -52,10 +58,52 @@ type Remember struct {
 
 type Stats struct{}
 
-// Forget deletes one memory by ID.
-type Forget struct{ ID string }
+// Forget deletes one memory by ID. A local miss, or a "remote:<node>:<id>" ID,
+// goes to the next peer; Hops is as in Recall.
+type Forget struct {
+	ID      string
+	Hops    int
+	Visited []string
+}
 
 type Sleep struct{}
+
+// Replication operations. Only keys with the sync role may run SyncInfo,
+// SyncChanges and SyncApply, and only with Config.SyncServer; SyncResolve runs
+// only through Replicate. They are never forwarded to the next peer.
+type (
+	// SyncInfo reports the store's replication identity.
+	SyncInfo struct{}
+	// SyncChanges pages the store's change log after Cursor. Tail returns only
+	// the cursor of the newest change. ExcludeDevice skips changes that device made.
+	SyncChanges struct {
+		Cursor, ExcludeDevice string
+		Limit                 int
+		Tail                  bool
+	}
+	// SyncApply applies changes from another store, each idempotently by event
+	// ID. Policy is "flag" or "last_writer_wins"; DELETE changes are skipped
+	// unless Deletes. It holds the apply lock: other operations get
+	// ErrSyncInProgress until it finishes.
+	SyncApply struct {
+		Events  []json.RawMessage
+		Policy  string
+		Deletes bool
+	}
+	// SyncResolve settles a flagged change with a new local change carrying
+	// Event's content that supersedes Event, Parents, and the local latest
+	// version. It holds the apply lock.
+	SyncResolve struct {
+		Event   json.RawMessage
+		Parents []string
+	}
+)
+
+const (
+	MaxSyncBatch = 200
+	// SyncProtocol is the replication protocol version SyncInfo reports.
+	SyncProtocol = 1
+)
 
 func (Recall) name() string {
 	return "recall"
@@ -77,6 +125,11 @@ func (Sleep) name() string {
 	return "sleep"
 }
 
+func (SyncInfo) name() string    { return "sync_info" }
+func (SyncChanges) name() string { return "sync_changes" }
+func (SyncApply) name() string   { return "sync_apply" }
+func (SyncResolve) name() string { return "sync_resolve" }
+
 // Config tunes the gateway. Provider names the provider in result IDs
 // ("<provider>:<id>"); it defaults to "memory". Zero values select the defaults: QueueLen 32, Timeout
 // 30s, SleepTimeout 10m, StartTimeout 2m, MaxRestarts 5 (so 0 cannot mean zero),
@@ -91,6 +144,15 @@ type Config struct {
 	MaxRestarts  int
 	AllowForget  bool
 	AllowSleep   bool
+	Next         *RecallPeer
+	// SyncServer lets sync keys replicate with this store; SyncAcceptDeletes
+	// lets them apply deletions. SyncTimeout bounds one apply (default 2m).
+	SyncServer        bool
+	SyncAcceptDeletes bool
+	SyncTimeout       time.Duration
+	// SyncLastWriterWins lets sync keys ask for last_writer_wins; otherwise
+	// only flag is accepted. The peer, not the key, sets the policy ceiling.
+	SyncLastWriterWins bool
 
 	restartBase time.Duration
 }
@@ -109,6 +171,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.SleepTimeout <= 0 {
 		c.SleepTimeout = 10 * time.Minute
+	}
+	if c.SyncTimeout <= 0 {
+		c.SyncTimeout = 2 * time.Minute
 	}
 	if c.StartTimeout <= 0 {
 		c.StartTimeout = 2 * time.Minute
@@ -146,6 +211,7 @@ type Gateway struct {
 	jobs     chan *job
 	ready    atomic.Bool
 	stopping atomic.Bool
+	applying atomic.Bool // an exclusive (apply) job is queued or running
 
 	mu     sync.RWMutex
 	closed bool
@@ -161,12 +227,23 @@ type Gateway struct {
 }
 
 type job struct {
-	ctx     context.Context
-	key     keys.Key
-	name    string
-	args    any
-	timeout time.Duration
-	done    chan result
+	ctx       context.Context
+	key       keys.Key
+	internal  bool // from Replicate: no key to recheck
+	exclusive bool // holds the apply lock until finished
+	name      string
+	args      any
+	timeout   time.Duration
+	done      chan result
+	g         *Gateway
+}
+
+// finish delivers the result and releases the apply lock the job holds.
+func (j *job) finish(r result) {
+	if j.exclusive {
+		j.g.applying.Store(false)
+	}
+	j.done <- r
 }
 
 type result struct {
@@ -220,6 +297,9 @@ func (g *Gateway) giveUp() {
 // Do validates and authorizes op, then waits for its result. If ctx ends first,
 // Do returns ctx.Err(); a job already queued is still run or skipped, never requeued.
 func (g *Gateway) Do(ctx context.Context, key keys.Key, op Op) (json.RawMessage, error) {
+	if f, ok := op.(Forget); ok && strings.HasPrefix(f.ID, "remote:") {
+		return g.forgetRemote(key, ctx, f)
+	}
 	args, err := prepare(key, op, g.cfg.Provider)
 	if err != nil {
 		return nil, err
@@ -227,11 +307,41 @@ func (g *Gateway) Do(ctx context.Context, key keys.Key, op Op) (json.RawMessage,
 	if !permitted(g.cfg, key.Role, op.name()) {
 		return nil, fmt.Errorf("%w: role %s may not %s", ErrForbidden, key.Role, op.name())
 	}
-	timeout := g.cfg.Timeout
-	if _, ok := op.(Sleep); ok {
-		timeout = g.cfg.SleepTimeout
+	if a, ok := op.(SyncApply); ok {
+		if a.Policy == "last_writer_wins" && !g.cfg.SyncLastWriterWins {
+			return nil, fmt.Errorf("%w: this store accepts only the flag policy", ErrForbidden)
+		}
+		if !g.cfg.SyncAcceptDeletes {
+			args.(map[string]any)["deletes"] = false
+		}
 	}
-	j := &job{ctx: ctx, key: key, name: op.name(), args: args, timeout: timeout, done: make(chan result, 1)}
+	return g.submit(ctx, &job{ctx: ctx, key: key}, op, args)
+}
+
+// Replicate runs a replication operation for this process's own sync runner,
+// without a key. It validates op like Do.
+func (g *Gateway) Replicate(ctx context.Context, op Op) (json.RawMessage, error) {
+	switch op.(type) {
+	case SyncInfo, SyncChanges, SyncApply, SyncResolve:
+	default:
+		return nil, invalid("not a replication operation")
+	}
+	args, err := prepare(keys.Key{}, op, g.cfg.Provider)
+	if err != nil {
+		return nil, err
+	}
+	return g.submit(ctx, &job{ctx: ctx, internal: true}, op, args)
+}
+
+func (g *Gateway) submit(ctx context.Context, j *job, op Op, args any) (json.RawMessage, error) {
+	timeout := g.cfg.Timeout
+	switch op.(type) {
+	case Sleep:
+		timeout = g.cfg.SleepTimeout
+	case SyncApply, SyncResolve:
+		timeout, j.exclusive = g.cfg.SyncTimeout, true
+	}
+	j.g, j.name, j.args, j.timeout, j.done = g, op.name(), args, timeout, make(chan result, 1)
 	if err := g.enqueue(j); err != nil {
 		return nil, err
 	}
@@ -240,10 +350,57 @@ func (g *Gateway) Do(ctx context.Context, key keys.Key, op Op) (json.RawMessage,
 		if r.err != nil {
 			return nil, r.err
 		}
-		return contract(g.cfg.Provider, op, r.raw)
+		if f, ok := op.(Forget); ok {
+			return g.forgetMiss(ctx, j.key, f, r.raw)
+		}
+		return g.contract(ctx, op, r.raw)
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+// forgetMiss returns a local delete or hide, and otherwise asks the next peer.
+func (g *Gateway) forgetMiss(ctx context.Context, key keys.Key, f Forget, raw json.RawMessage) (json.RawMessage, error) {
+	var res struct{ Deleted, Hidden bool }
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return nil, &provider.OpError{Msg: "InvalidResult: " + err.Error()}
+	}
+	if res.Deleted || res.Hidden {
+		return raw, nil
+	}
+	// The local call can take a while; a key revoked during it must not spend the
+	// peer's maintenance key.
+	if k, ok := g.keys.Active(key.ID); !ok || !permitted(g.cfg, k.Role, "forget") {
+		return nil, fmt.Errorf("%w: key %s no longer permits forget", ErrForbidden, key.ID)
+	}
+	return g.forgetNext(ctx, f.ID, f)
+}
+
+// forgetRemote routes a peer result's ID without touching the local store.
+func (g *Gateway) forgetRemote(key keys.Key, ctx context.Context, f Forget) (json.RawMessage, error) {
+	// Node names may contain ':' (host:port), so match the known peer as a prefix.
+	rest := strings.TrimPrefix(f.ID, "remote:")
+	if !strings.Contains(rest, ":") || strings.HasPrefix(rest, ":") || strings.HasSuffix(rest, ":") || len(f.ID) > 512 || !utf8.ValidString(f.ID) {
+		return nil, invalid("id must be remote:<node>:<id>")
+	}
+	if !permitted(g.cfg, key.Role, "forget") {
+		return nil, fmt.Errorf("%w: role %s may not forget", ErrForbidden, key.Role)
+	}
+	id := f.ID
+	if n := g.cfg.Next; n != nil {
+		if peerID, ok := strings.CutPrefix(rest, n.node+":"); ok && peerID != "" {
+			id = peerID // the peer's own ID; nodes further on get it unchanged
+		}
+	}
+	return g.forgetNext(ctx, id, f)
+}
+
+func (g *Gateway) forgetNext(ctx context.Context, id string, f Forget) (json.RawMessage, error) {
+	n := g.cfg.Next
+	if n == nil || !n.mayForward(f.Hops, f.Visited) {
+		return nil, fmt.Errorf("%w: memory not found on any node", ErrNotFound)
+	}
+	return n.forget(ctx, id, f.Hops, f.Visited)
 }
 
 // contract turns a provider result into the client contract, which follows mem0's
@@ -251,24 +408,29 @@ func (g *Gateway) Do(ctx context.Context, key keys.Key, op Op) (json.RawMessage,
 // reports {results: [{id, memory, event: "ADD"}]}, and stats and sleep are keyed
 // by provider name. A result that does not match the provider contract is an
 // *OpError; the operation itself did complete.
-func contract(name string, op Op, raw json.RawMessage) (json.RawMessage, error) {
+func (g *Gateway) contract(ctx context.Context, op Op, raw json.RawMessage) (json.RawMessage, error) {
+	name := g.cfg.Provider
 	bad := func(err error) (json.RawMessage, error) {
 		return nil, &provider.OpError{Msg: "InvalidResult: " + err.Error()}
 	}
 	switch o := op.(type) {
 	case Recall:
-		var r struct{ Results []provider.Memory }
-		if err := json.Unmarshal(raw, &r); err != nil {
+		// Decode only provider fields; origin and remote IDs are gateway-owned.
+		var local struct{ Results []provider.Memory }
+		if err := json.Unmarshal(raw, &local); err != nil {
 			return bad(err)
 		}
-		if r.Results == nil {
-			r.Results = []provider.Memory{}
+		r := recallResult{Results: make([]recallMemory, 0, len(local.Results))}
+		for _, m := range local.Results {
+			m.ID = name + ":" + m.ID
+			m.Provider = name
+			r.Results = append(r.Results, recallMemory{Memory: m})
 		}
-		for i := range r.Results {
-			r.Results[i].ID = name + ":" + r.Results[i].ID
-			r.Results[i].Provider = name
+		// Call the peer after the provider job has finished, outside its queue.
+		if next := g.cfg.Next; next != nil {
+			r.Results = next.fallback(ctx, o, r.Results)
 		}
-		return json.Marshal(map[string]any{"results": r.Results})
+		return json.Marshal(r)
 	case Remember:
 		var r struct{ ID string }
 		if err := json.Unmarshal(raw, &r); err != nil {
@@ -278,6 +440,14 @@ func contract(name string, op Op, raw json.RawMessage) (json.RawMessage, error) 
 		return json.Marshal(map[string]any{"results": []map[string]string{added}})
 	case Stats, Sleep:
 		return json.Marshal(map[string]any{"providers": map[string]json.RawMessage{name: raw}})
+	case SyncInfo:
+		var r struct {
+			DeviceID string `json:"device_id"`
+		}
+		if err := json.Unmarshal(raw, &r); err != nil || r.DeviceID == "" {
+			return bad(errors.New("no device_id"))
+		}
+		return json.Marshal(map[string]any{"device_id": r.DeviceID, "provider": name, "protocol": SyncProtocol})
 	}
 	return raw, nil
 }
@@ -291,13 +461,28 @@ func (g *Gateway) enqueue(j *job) error {
 	case !g.Ready():
 		return ErrUnavailable
 	}
+	// Jobs queued before an apply still run first; new ones are refused at once
+	// until it finishes, rather than waiting behind it.
+	if j.exclusive {
+		if !g.applying.CompareAndSwap(false, true) {
+			return ErrSyncInProgress
+		}
+	} else if g.applying.Load() {
+		return ErrSyncInProgress
+	}
 	select {
 	case g.jobs <- j:
 		return nil
 	default:
+		if j.exclusive {
+			g.applying.Store(false)
+		}
 		return ErrBusy
 	}
 }
+
+// Syncing reports whether a replication batch holds the apply lock.
+func (g *Gateway) Syncing() bool { return g.applying.Load() }
 
 // Shutdown stops accepting work and waits for the in-flight call and queued jobs
 // until ctx ends. Then it cancels the in-flight call, fails the queued jobs with
@@ -344,16 +529,16 @@ func (g *Gateway) run(b Backend) {
 	for j := range g.jobs {
 		// A job whose ctx ended before dispatch never starts.
 		if err := j.ctx.Err(); err != nil {
-			j.done <- result{err: err}
+			j.finish(result{err: err})
 			continue
 		}
 		if err := g.recheck(j); err != nil {
-			j.done <- result{err: err}
+			j.finish(result{err: err})
 			continue
 		}
 		// b is nil once restarts are exhausted.
 		if b == nil {
-			j.done <- result{err: ErrUnavailable}
+			j.finish(result{err: ErrUnavailable})
 			continue
 		}
 		raw, err := g.call(b, j)
@@ -363,7 +548,7 @@ func (g *Gateway) run(b Backend) {
 		if dead {
 			g.ready.Store(false)
 		}
-		j.done <- result{raw: raw, err: err}
+		j.finish(result{raw: raw, err: err})
 		if !dead {
 			deaths = 0
 			continue
@@ -385,6 +570,9 @@ func (g *Gateway) run(b Backend) {
 func (g *Gateway) recheck(j *job) error {
 	if g.halt.Err() != nil {
 		return ErrShuttingDown
+	}
+	if j.internal {
+		return nil
 	}
 	k, ok := g.keys.Active(j.key.ID)
 	if !ok || !permitted(g.cfg, k.Role, j.name) {
@@ -423,7 +611,7 @@ func (g *Gateway) restartDraining() Backend {
 			if g.halt.Err() != nil {
 				err = ErrShuttingDown
 			}
-			j.done <- result{err: err}
+			j.finish(result{err: err})
 		}
 	}
 }
@@ -522,8 +710,33 @@ func prepare(key keys.Key, op Op, name string) (any, error) {
 			}
 		}
 		return map[string]any{"id": id}, nil
-	case Stats, Sleep:
+	case Stats, Sleep, SyncInfo:
 		return map[string]any{}, nil
+	case SyncChanges:
+		limit := o.Limit
+		if limit == 0 {
+			limit = 50
+		}
+		if limit < 1 || limit > MaxSyncBatch {
+			return nil, invalid("limit %d outside 1-%d", o.Limit, MaxSyncBatch)
+		}
+		if len(o.Cursor) > 1024 || len(o.ExcludeDevice) > 128 || !utf8.ValidString(o.Cursor) || !utf8.ValidString(o.ExcludeDevice) {
+			return nil, invalid("cursor or exclude_device too long or not UTF-8")
+		}
+		return map[string]any{"cursor": o.Cursor, "limit": limit, "exclude_device": o.ExcludeDevice, "tail": o.Tail}, nil
+	case SyncApply:
+		if len(o.Events) == 0 || len(o.Events) > MaxSyncBatch {
+			return nil, invalid("events must hold 1-%d changes", MaxSyncBatch)
+		}
+		if o.Policy != "flag" && o.Policy != "last_writer_wins" {
+			return nil, invalid("policy must be flag or last_writer_wins")
+		}
+		return map[string]any{"events": o.Events, "policy": o.Policy, "deletes": o.Deletes}, nil
+	case SyncResolve:
+		if len(o.Event) == 0 || len(o.Parents) > 8 {
+			return nil, invalid("event is required, with at most 8 parents")
+		}
+		return map[string]any{"event": o.Event, "parents": o.Parents}, nil
 	default:
 		return nil, invalid("unknown operation")
 	}
@@ -536,6 +749,8 @@ func invalid(format string, a ...any) error {
 // permitted implements the role table in README.md (API keys).
 func permitted(cfg Config, role keys.Role, op string) bool {
 	switch role {
+	case keys.Sync:
+		return cfg.SyncServer && (op == "sync_info" || op == "sync_changes" || op == "sync_apply")
 	case keys.ReadOnly:
 		return op == "recall" || op == "stats"
 	case keys.ReadWrite:
