@@ -56,7 +56,7 @@ if [ "$NODE" = "$MASTER" ]; then
 			'. + [{endpoint: $ep, credential_file: $k}]' <<<"$peers")
 	done
 	full=$(jq --argjson peers "$peers" --arg iv "${SYNC_INTERVAL:-2m}" --arg dir "${SYNC_DIRECTION:-both}" --arg pol "${SYNC_POLICY:-flag}" \
-		'. + {sync: {peers: $peers, interval: $iv, on_start: true, history: true, direction: $dir, policy: $pol}}' <<<"$full")
+		'. + {sync: {peers: $peers, interval: $iv, on_start: ($iv != "0"), history: true, direction: $dir, policy: $pol}}' <<<"$full")
 fi
 printf '%s\n' "$full" >"$cfg"
 

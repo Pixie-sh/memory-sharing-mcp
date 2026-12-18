@@ -7,7 +7,7 @@ set -euo pipefail
 S=/lab/state
 db=$S/store/mnemosyne.db
 post() {
-	curl -sS -H "Authorization: Bearer $(cat $S/rw.key)" -H 'Content-Type: application/json' \
+	curl -sS --fail-with-body -H "Authorization: Bearer $(cat $S/rw.key)" -H 'Content-Type: application/json' \
 		-H 'X-Caller: lab' --data-binary "$2" "http://127.0.0.1:8790$1"
 	echo
 }
