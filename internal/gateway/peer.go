@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -20,8 +22,13 @@ import (
 
 const (
 	RecallHopHeader = "X-MSM-Hops"
-	maxRecallHops   = 3
-	maxPeerBody     = 16 << 20 // up to 50 results with full, JSON-escaped content
+	// VisitedHeader lists the per-process node IDs a chained request has passed
+	// through, comma-separated, so a request never returns to a node it visited.
+	VisitedHeader = "X-MSM-Visited"
+	maxRecallHops = 3
+	// MaxVisited bounds an inbound visited list: one ID per hop, plus the sender.
+	MaxVisited  = maxRecallHops + 1
+	maxPeerBody = 16 << 20 // up to 50 results with full, JSON-escaped content
 )
 
 type recallMemory struct {
@@ -34,9 +41,37 @@ type recallResult struct {
 	Results []recallMemory `json:"results"`
 }
 
+// mayForward reports whether a request with these markers may go to the peer:
+// within the hop limit, and not already through this node.
+func (p *RecallPeer) mayForward(hops int, visited []string) bool {
+	return hops >= 0 && hops < maxRecallHops && !slices.Contains(visited, p.self)
+}
+
+// markers sets the hop and visited headers for the next hop.
+func (p *RecallPeer) markers(req *http.Request, hops int, visited []string) {
+	req.Header.Set(RecallHopHeader, strconv.Itoa(hops+1))
+	req.Header.Set(VisitedHeader, strings.Join(append(slices.Clip(visited), p.self), ","))
+}
+
+// BaseURL checks a peer's base URL: https, or http on loopback, with no path,
+// credentials, query, or fragment. It returns the URL without a trailing slash.
+func BaseURL(endpoint string) (string, error) {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Hostname() == "" || u.User != nil || strings.ContainsAny(endpoint, "?#") || (u.EscapedPath() != "" && u.EscapedPath() != "/") {
+		return "", errors.New("endpoint must be a base URL without a path, credentials, query, or fragment")
+	}
+	host := u.Hostname()
+	if u.Scheme != "https" && !(u.Scheme == "http" && (host == "localhost" || net.ParseIP(host).IsLoopback())) {
+		return "", errors.New("endpoint requires https, or http on loopback")
+	}
+	u.Path = ""
+	return u.String(), nil
+}
+
 // RecallPeer is one optional next hop. It is safe for concurrent recalls.
 type RecallPeer struct {
 	endpoint, node, secret string
+	self                   string // this process's node ID for loop detection
 	minScore               float64
 	client                 http.Client
 	log                    *slog.Logger
@@ -44,17 +79,13 @@ type RecallPeer struct {
 
 // NewRecallPeer configures a peer without contacting it.
 func NewRecallPeer(endpoint, secret string, timeout time.Duration, minScore float64, log *slog.Logger) (*RecallPeer, error) {
-	u, err := url.Parse(endpoint)
-	if err != nil || u.Hostname() == "" || u.User != nil || strings.ContainsAny(endpoint, "?#") || (u.EscapedPath() != "" && u.EscapedPath() != "/") {
-		return nil, errors.New("next.endpoint must be a base URL without a path, credentials, query, or fragment")
+	base, err := BaseURL(endpoint)
+	if err != nil {
+		return nil, fmt.Errorf("next.%w", err)
 	}
-	host := u.Hostname()
-	if u.Scheme != "https" && !(u.Scheme == "http" && (host == "localhost" || net.ParseIP(host).IsLoopback())) {
-		return nil, errors.New("next.endpoint requires https, or http on loopback")
-	}
-	u.Path = ""
+	u, _ := url.Parse(base)
 	return &RecallPeer{
-		endpoint: u.String(), node: u.Host, secret: secret, minScore: minScore, log: log,
+		endpoint: base, node: u.Host, self: rand.Text(), secret: secret, minScore: minScore, log: log,
 		client: http.Client{
 			Timeout:       timeout,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -63,7 +94,7 @@ func NewRecallPeer(endpoint, secret string, timeout time.Duration, minScore floa
 }
 
 func (p *RecallPeer) fallback(ctx context.Context, op Recall, local []recallMemory) []recallMemory {
-	if op.Hops < 0 || op.Hops >= maxRecallHops {
+	if !p.mayForward(op.Hops, op.Visited) {
 		return local
 	}
 	if len(local) > 0 {
@@ -76,6 +107,11 @@ func (p *RecallPeer) fallback(ctx context.Context, op Recall, local []recallMemo
 		op.TopK = 5
 	}
 	peer := p.fetch(ctx, op)
+	// A replicated memory keeps its provider ID on both stores: keep the local
+	// copy. Same ID with different content is a diverged copy, so both stay.
+	peer = slices.DeleteFunc(peer, func(m recallMemory) bool {
+		return slices.ContainsFunc(local, func(l recallMemory) bool { return l.ID == m.PeerID && l.Memory.Memory == m.Memory.Memory })
+	})
 	p.log.Info("recall fallback", "node", p.node, "local", len(local), "peer", len(peer))
 	if len(peer) == 0 {
 		return local
@@ -98,7 +134,7 @@ func (p *RecallPeer) fetch(ctx context.Context, op Recall) []recallMemory {
 	}
 	req.Header.Set("Authorization", "Bearer "+p.secret)
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set(RecallHopHeader, strconv.Itoa(op.Hops+1))
+	p.markers(req, op.Hops, op.Visited)
 	resp, err := p.client.Do(req)
 	if err != nil {
 		return fail("transport", 0)
@@ -129,7 +165,7 @@ func (p *RecallPeer) fetch(ctx context.Context, op Recall) []recallMemory {
 
 // forget asks the peer to forget id. Unlike recall, every peer failure is the
 // caller's error: a lost reply may hide an applied delete.
-func (p *RecallPeer) forget(ctx context.Context, id string, hops int) (json.RawMessage, error) {
+func (p *RecallPeer) forget(ctx context.Context, id string, hops int, visited []string) (json.RawMessage, error) {
 	// The host stays in the log only; client errors must not disclose the chain.
 	fail := func(reason string, status int, err error) (json.RawMessage, error) {
 		p.log.Warn("forget peer failed", "node", p.node, "reason", reason, "status", status)
@@ -142,7 +178,7 @@ func (p *RecallPeer) forget(ctx context.Context, id string, hops int) (json.RawM
 	}
 	req.Header.Set("Authorization", "Bearer "+p.secret)
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set(RecallHopHeader, strconv.Itoa(hops+1))
+	p.markers(req, hops, visited)
 	resp, err := p.client.Do(req)
 	if err != nil {
 		return fail("transport", 0, provider.ErrIndeterminate)

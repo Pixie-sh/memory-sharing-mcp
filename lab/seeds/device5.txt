@@ -1,0 +1,3 @@
+Tablet: reading list includes Designing Data-Intensive Applications.
+Conference talk draft: replication without a central server, using event logs.
+Travel: the Lisbon office is near Cais do Sodre.

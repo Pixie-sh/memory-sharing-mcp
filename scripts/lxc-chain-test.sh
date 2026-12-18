@@ -70,8 +70,9 @@ local_post() {
 	local extra=()
 	while [ "${1:-}" = -H ]; do extra+=(-H "$2"); shift 2; done
 	local code
-	code=$(curl -s -o "$work/body" -w '%{http_code}' "${extra[@]}" \
-		-H 'Content-Type: application/json' -d "$3" "$base/v1/$2")
+	# ${extra[@]+...}: bash 3.2 treats an empty "${extra[@]}" as unbound under set -u.
+	code=$(curl -s -o "$work/body" -w '%{http_code}' "${extra[@]+"${extra[@]}"}" \
+		-H 'Content-Type: application/json' -d "$2" "$base/v1/$1")
 	printf '%s %s\n' "$code" "$(cat "$work/body")"
 }
 peer_post() {
@@ -98,7 +99,7 @@ grep -q '"peer_id":"' "$work/body" || fail "no peer_id in $got"
 ok "empty local result fell back to the peer; id and origin present"
 
 # 3. A hop marker at the limit stops the chain: local only, no marker.
-got=$(local_post recall "{\"query\":\"$marker\",\"top_k\":3}" -H "X-MSM-Hops: 3")
+got=$(local_post -H "X-MSM-Hops: 3" recall "{\"query\":\"$marker\",\"top_k\":3}")
 [ "${got%% *}" = 200 ] || fail "hop-limited recall: $got"
 grep -q "$marker" "$work/body" && fail "hop limit did not stop the chain: $got"
 ok "X-MSM-Hops: 3 served locally only"

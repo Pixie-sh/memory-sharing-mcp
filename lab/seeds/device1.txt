@@ -1,0 +1,3 @@
+Rui's MacBook: the memory-sharing-mcp gateway listens on 127.0.0.1:8790.
+Project Pixie: releases are cut from main on Thursdays.
+Prefer Go standard library over new dependencies in memory-sharing-mcp.

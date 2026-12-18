@@ -2,6 +2,7 @@ package transport
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"time"
@@ -43,6 +44,28 @@ func (statsInput) op() gateway.Op { return gateway.Stats{} }
 func (in forgetInput) op() gateway.Op { return gateway.Forget{ID: in.ID} }
 
 func (sleepInput) op() gateway.Op { return gateway.Sleep{} }
+
+type (
+	syncChangesInput struct {
+		Cursor        string `json:"cursor"`
+		Limit         int    `json:"limit"`
+		ExcludeDevice string `json:"exclude_device"`
+		Tail          bool   `json:"tail"`
+	}
+	syncApplyInput struct {
+		Events  []json.RawMessage `json:"events"`
+		Policy  string            `json:"policy"`
+		Deletes bool              `json:"deletes"`
+	}
+)
+
+func (in syncChangesInput) op() gateway.Op {
+	return gateway.SyncChanges{Cursor: in.Cursor, Limit: in.Limit, ExcludeDevice: in.ExcludeDevice, Tail: in.Tail}
+}
+
+func (in syncApplyInput) op() gateway.Op {
+	return gateway.SyncApply{Events: in.Events, Policy: in.Policy, Deletes: in.Deletes}
+}
 
 // newServer returns the MCP server with the five memory tools. Every call
 // authenticates with the key of its own HTTP request, not the session's key.

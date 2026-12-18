@@ -142,9 +142,20 @@ func TestRecallChainLoop(t *testing.T) {
 	})
 	peer.Start()
 	defer peer.Close()
+	// The visited marker stops the request on its first return, before the hop limit.
 	status, body := e.post("/v1/recall", e.ro, `{"query":"loop"}`)
-	if status != http.StatusOK || body != `{"results":[]}` || e.fb.count() != 4 {
-		t.Fatalf("loop: status=%d body=%s provider calls=%d, want 4", status, body, e.fb.count())
+	if status != http.StatusOK || body != `{"results":[]}` || e.fb.count() != 2 {
+		t.Fatalf("loop: status=%d body=%s provider calls=%d, want 2", status, body, e.fb.count())
+	}
+
+	// Without the visited marker, the hop limit still ends the loop.
+	strip := peer.Config.Handler
+	peer.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Del(gateway.VisitedHeader)
+		strip.ServeHTTP(w, r)
+	})
+	if status, _ := e.post("/v1/recall", e.ro, `{"query":"loop"}`); status != http.StatusOK || e.fb.count() != 6 {
+		t.Fatalf("hop backstop: status=%d provider calls=%d, want 6", status, e.fb.count())
 	}
 
 	req := httptest.NewRequest("POST", "/v1/recall", strings.NewReader(`{"query":"bad marker"}`))
@@ -152,7 +163,16 @@ func TestRecallChainLoop(t *testing.T) {
 	req.Header.Set(gateway.RecallHopHeader, "bad")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
-	if w.Code != http.StatusOK || e.fb.count() != 5 {
+	if w.Code != http.StatusOK || e.fb.count() != 7 {
 		t.Fatalf("malformed marker forwarded: status=%d calls=%d", w.Code, e.fb.count())
+	}
+
+	req = httptest.NewRequest("POST", "/v1/recall", strings.NewReader(`{"query":"bad visited"}`))
+	req.Header.Set("Authorization", "Bearer "+e.ro)
+	req.Header.Set(gateway.VisitedHeader, "a,,b")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || e.fb.count() != 8 {
+		t.Fatalf("malformed visited forwarded: status=%d calls=%d", w.Code, e.fb.count())
 	}
 }

@@ -336,11 +336,27 @@ be absolute or start with `~/`.
 | `endpoint` | `http://<listen>/mcp` | Where `mcp serve` connects: https, or http on loopback. |
 | `credential_file` | none | Key file `mcp serve` reads. `$MSM_API_KEY` overrides it. |
 | `next` | none | Optional peer that `http serve` asks when recall finds nothing (or only weak matches) and when forget does not find the id locally. |
+| `sync` | none | Makes this node the master that replicates with its peers. See [Replicate between gateways](#replicate-between-gateways). |
+| `sync_server` | none | Lets the master's `sync` key replicate with this store. |
 
-For example, add this top-level field to the gateway config:
+### Chain a local gateway to a shared store
+
+An agent can search a shared store without switching endpoints or copying
+memories between stores. The local gateway searches its own store first.
+`next.min_score` controls when it also asks the shared gateway (the peer).
+
+Add `next` alongside `provider` in the local gateway's config and restart
+`http serve` after changing it:
 
 ```json
-{"next": {"endpoint": "https://memory.example.com", "credential_file": "~/peer.key", "timeout": "5s", "min_score": 0}}
+{
+  "next": {
+    "endpoint": "https://memory.example.com",
+    "credential_file": "~/peer.key",
+    "timeout": "5s",
+    "min_score": 0.3
+  }
+}
 ```
 
 Use a trusted peer: it receives the recall query and `top_k`, and the ids
@@ -351,17 +367,39 @@ key chains recall only; for forget to chain too, use a maintenance key on a
 peer with `allow_forget: true`.
 `$MSM_API_KEY` does not override the peer key. The timeout defaults to `5s`.
 
-With `min_score: 0` (the default), only empty results go to the peer. A positive
-threshold also triggers fallback when the best local result has a score below
-it. If that result has no score, only empty results trigger fallback. Start at
-zero and calibrate any threshold on the local provider. Higher scores are
-assumed better; with a vector store that reports distances, keep it at zero.
-Each node waits for its peer's whole answer, including the peer's own
-fallback, so the outermost timeout bounds the chain: give nodes further down a
-shorter `timeout`. Peer results go first,
-then local results, up to `top_k`. An empty or failed peer response leaves the
-local result unchanged. A recall or forget can traverse at most three peer
-hops. remember, stats and sleep stay local.
+#### Tune recall with `min_score`
+
+Suppose an agent asks about **A/B testing**. The local store finds a note
+about software tests with a score of `0.11`. The shared store has the team's
+A/B test plan. With the default `0`, the local note is enough to stop the
+search. With `0.3`, the gateway also asks the peer and returns the plan first.
+
+| Best local result | `min_score: 0` (default) | `min_score: 0.3` |
+| --- | --- | --- |
+| No results | Ask peer | Ask peer |
+| Score below `0.3` | Local only | Ask peer |
+| Score at or above `0.3` | Local only | Local only |
+| Score missing | Local only | Local only |
+
+The threshold triggers a lookup, not a filter. Peer results come first,
+then local results up to `top_k`. The gateway does not compare scores across
+stores. If the peer fails or returns nothing, the local results stand.
+
+`0.3` is an example, not a universal cutoff. Start at `0` and check scores
+for queries you know well. Raising the threshold sends more queries to the
+peer and can add latency. Keep it at `0` if lower scores mean better matches.
+To verify a lookup, check the local gateway log for `recall fallback` and
+its `local` and `peer` result counts. Peer results include `node` and `peer_id`.
+
+#### Chain limits and deletion
+
+A recall or forget never returns to a gateway it already passed through (each
+forwarded request carries an `X-MSM-Visited` list of per-process node ids), so
+two gateways can chain to each other. It can also traverse at most three peer
+hops. `remember`, `stats`
+and `sleep` stay local. Each node waits for its peer's whole answer, including
+the peer's own fallback, so the outermost timeout bounds the chain. Give
+nodes further down a shorter `timeout`.
 
 Forget tries the local store first. If the id is neither deleted nor hidden
 there, it goes to `next`, which does the same. An id from a peer result
@@ -372,6 +410,111 @@ indeterminate` if the peer is down or times out (the delete may have
 happened). Stores that began as a copy share ids, so a local miss can delete
 the peer's copy.
 
+### Replicate between gateways
+
+Chaining searches a peer; replication copies memories, so each store can
+answer while the others are offline. Only Mnemosyne is supported. It builds on
+Mnemosyne's change log: every change to a working memory in the configured
+`mnemosyne.session`, from any writer, becomes an event with a stable id, and
+applying an event twice is harmless. Replicated memories keep session scope
+and their author (`agent_id`). Memories in other sessions are not sent.
+
+One node, the **master**, replicates with every peer in `sync.peers`. Each run
+first pulls from all peers, then pushes to all of them, so a change made on
+one peer reaches the others in the same run. The master keeps all state in
+`<state_dir>/sync.db`: cursors per peer and direction, every store's sync
+identity, and flagged changes. Peers keep none, so the master can move to
+another node; the new master replays history once and skips what is already
+there. A batch is fetched before the receiving store is locked, and its
+cursor advances only after the batch is applied, so an interrupted run
+resumes where it stopped.
+
+On each peer, enable the server side and create a `sync` key:
+
+```json
+{"sync_server": {}}
+```
+
+```bash
+memory-sharing-mcp mcp keygen --name master --role sync   # copy the key file to the master, mode 0600
+```
+
+On the master:
+
+```json
+{
+  "sync": {
+    "peers": [
+      {"endpoint": "http://127.0.0.1:8792", "credential_file": "~/.config/memory-sharing-mcp/peer-sync.key"}
+    ],
+    "interval": "1h",
+    "on_start": true,
+    "history": true
+  }
+}
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `sync.peers[].endpoint`, `sync.peers[].credential_file` | required | Peer base URL (https, or http on loopback, such as an SSH tunnel) and its `sync` key. |
+| `sync.direction` | `both` | `pull` (peers to here), `push` (here to peers), or `both`. |
+| `sync.policy` | `flag` | `flag`: a memory changed on both sides is left alone and flagged for a human. `last_writer_wins`: the later change wins; the peer must allow it. |
+| `sync.interval` | `1h` | Time between runs, from service start; at least `10s`. `"0"` runs only on demand (`kill -USR1 <pid>`). Each run briefly locks each receiving store, so pick the longest interval you can live with. Runs never overlap. |
+| `sync.on_start` | `false` | Also run once when the service starts. |
+| `sync.history` | `false` | On the first run, copy existing memories too. Otherwise only later changes. |
+| `sync.propagate_deletes` | `false` | Send deletions. A peer applies them only with `sync_server.accept_deletes`. |
+| `sync.batch_size`, `sync.retries`, `sync.timeout` | `50`, `3`, `60s` | Changes per batch (at most 200), retries of a transient failure (`0` disables them), and per-request timeout. |
+| `sync_server.policy` | `flag` | Most permissive policy the master may ask for. A request for `last_writer_wins` is refused unless this is `last_writer_wins`. |
+| `sync_server.accept_deletes` | `false` | Apply deletions the master sends. |
+| `sync_server.apply_timeout` | `2m` | Upper bound for applying one batch. |
+
+`SIGUSR1` starts a run on the master at once, whatever the interval.
+
+While a batch is applied, the receiving gateway refuses other operations with
+`429 sync_in_progress` and `Retry-After: 5`; MCP clients get a
+`sync_in_progress` tool error. `/healthz` and `/readyz` stay responsive. The
+gateway runs one store call at a time anyway, so an agent's write never
+lands in the middle of a batch.
+
+**Conflicts.** With `flag`, a change applies only if it was made on top of
+the receiving store's current version (by event ancestry, not clocks). A
+memory changed on two stores between runs is flagged, not overwritten. Agents
+cannot edit memories through the gateway, so conflicts come from writers
+outside it.
+
+Deletions stay local by default. Mnemosyne's `sleep` deletes working memories
+when it consolidates them, so copying deletions would remove the peers'
+copies of memories that live on here only as a summary. Consolidated
+(episodic) memories are not replicated.
+
+**Flagged changes.** Conflicts and changes that failed to apply are recorded
+on the master. Settle them there; the next run carries out the decision and
+sends the result to every store:
+
+```bash
+memory-sharing-mcp sync status              # cursors and count of unsettled flags
+memory-sharing-mcp sync conflicts [--all]
+memory-sharing-mcp sync decide <id> local   # keep the master's version; or remote, retry, dismiss
+memory-sharing-mcp sync reset               # recover: replay every change log in full; flags are kept
+```
+
+A decision of `local` or `remote` also closes the memory's other open
+conflict flags.
+
+**Restored stores.** Each cursor is anchored to an event. If a store is
+restored from a backup, replaced, or its change log rewritten, the run stops
+with a cursor-mismatch or identity error rather than skipping changes. Check
+the stores, then run `sync reset`: the next run replays every log in full,
+including each store's own changes, so changes a restore lost come back.
+
+Anyone who can read any synced store can read the replicated memories, and
+disabling sync does not remove copies already made. A `sync` key can read and
+write the whole synced session; keep it on the tunnel only.
+
+To try it, `lab/` runs five simulated devices in Docker, chained in a ring,
+with one master: `lab/lab.sh up`, then `lab/lab.sh logs`, `lab/lab.sh sync`,
+`lab/lab.sh master device3`, `lab/lab.sh interval 30m`.
+
 ## API keys
 
 ```bash
@@ -381,12 +524,13 @@ memory-sharing-mcp mcp keys list
 memory-sharing-mcp mcp keys revoke <key-id>
 ```
 
-| Operation | read-only | read-write (default) | maintenance |
-| --- | --- | --- | --- |
-| recall, stats | yes | yes | yes |
-| remember | no | yes | yes |
-| forget | no | no | only with `allow_forget` |
-| sleep (consolidate) | no | no | only with `allow_sleep` |
+| Operation | read-only | read-write (default) | maintenance | sync |
+| --- | --- | --- | --- | --- |
+| recall, stats | yes | yes | yes | no |
+| remember | no | yes | yes | no |
+| forget | no | no | only with `allow_forget` | no |
+| sleep (consolidate) | no | no | only with `allow_sleep` | no |
+| `/v1/sync/*` (replication) | no | no | no | only with `sync_server` |
 
 Deleting memories is off by default. A read-write key gets
 `forbidden: role read-write may not forget`, and so does a maintenance key

@@ -1,0 +1,3 @@
+A/B testing: the checkout experiment compares the one-page and two-page flows; success metric is conversion.
+Phone notes: the dentist appointment is on the first Monday of the month.
+Marketing prefers Plausible over Google Analytics.
