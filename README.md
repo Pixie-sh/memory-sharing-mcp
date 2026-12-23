@@ -1,9 +1,9 @@
 # memory-sharing-mcp
 
-Serve **one memory to many agents**. Pi, Claude Code, OpenCode, Codex, and any
-other MCP client read and write the same memory store through one
-authenticated MCP and REST service, on one machine or
-[across machines](#across-machines).
+**One memory layer for your agents, across tools and machines.** Pi, Claude Code, OpenCode, Codex, and any
+other MCP client can share a store, search another gateway on demand, or
+keep local copies for offline work. [Compare the setups](#share-chain-or-sync)
+or [try two gateways](#try-two-gateways).
 
 One process, `http serve`, owns the store. Every agent talks to it, either over
 Streamable HTTP MCP or through a small stdio adapter (`mcp serve`). No agent
@@ -64,6 +64,39 @@ memory-sharing-mcp install
 ```
 
 6. Connect your agents: see [Agents setup](#agents-setup).
+
+## Share, chain or sync
+
+| | [Share](#quick-start) | [Chain](#chain-a-local-gateway-to-a-shared-store) | [Sync](#replicate-between-gateways) |
+| --- | --- | --- | --- |
+| Stores | One for all agents | Independent | Independent |
+| What travels | Agent requests and replies | Fallback queries and results | Working memory changes |
+| Copies memories between stores | No | No | Yes |
+| When disconnected | Need the gateway | Local results only | Local and previously synced memories |
+| Providers | One per gateway | Can mix providers | Mnemosyne only |
+
+**Share** a gateway when Claude Code saves a deployment decision and Pi
+needs to see it immediately. With separate gateways, choose which way
+queries or changes should travel:
+
+- **Laptop ↔ desktop.** Give each gateway a read-only key issued by the other
+  and point each `next` at its peer. Either machine can find a decision saved
+  on the other while both are online. [Try it below](#try-two-gateways).
+- **Personal → team.** Point each developer's `next` at a shared gateway with
+  a dedicated read-only key. A local miss for “Who approves releases?” asks
+  the team store. Personal writes stay local, but the team sees forwarded
+  queries. Don't configure a reverse link to private stores.
+- **Personal → project → team → organization.** Set one `next` per gateway.
+  Each searches locally before forwarding. With default settings the first
+  nonempty result stops the search. Three hops is the limit. Only link stores
+  whose results all upstream callers may read.
+- **Laptop ↔ home server, offline.** [Sync](#replicate-between-gateways) before
+  leaving home to read saved notes on the train. Add chaining to look up new
+  notes between runs while connected. A sync key can read and write the whole
+  synced session; a read-only chaining key cannot replicate it.
+
+For separate machines, use [an SSH tunnel or HTTPS proxy](#across-machines).
+The gateways themselves listen on loopback.
 
 ## Choose a provider
 
@@ -367,6 +400,51 @@ key chains recall only; for forget to chain too, use a maintenance key on a
 peer with `allow_forget: true`.
 `$MSM_API_KEY` does not override the peer key. The timeout defaults to `5s`.
 
+#### Try two gateways
+
+From the repository root, run this example with Bash, Go 1.26+, curl, jq and
+Mnemosyne. If already installed, skip the first command. Set `MSM_TEST_PYTHON`
+if the Mnemosyne interpreter isn't under `~/.local/share/uv/tools/mnemosyne-memory/bin/`.
+
+```bash
+uv tool install mnemosyne-memory==3.15.1
+bash lab/two-nodes.sh
+bash lab/two-nodes.sh --sync
+```
+
+[The demo](lab/two-nodes.sh) builds the checkout, starts two temporary stores
+on free loopback ports **18791** (A) and **18792** (B), and removes the demo
+stores and credentials on exit. Each run starts fresh.
+
+1. Each node issues a key with `mcp keygen --name peer --role read-only`.
+   A's `next.endpoint` is `http://127.0.0.1:18792` and its `next.credential_file`
+   contains B's key. B uses port 18791 and A's key. The agent credentials are separate.
+2. A writer calls `POST /v1/remember` on B with `{"content":"Orchid rollout starts on Tuesday."}`.
+3. A reader calls `POST /v1/recall` on A with `{"query":"Orchid rollout","top_k":1}`.
+   A is empty, so it asks B. Here's a real response with scoring and metadata omitted:
+
+```json
+{
+  "results": [{
+    "id": "remote:127.0.0.1:18792:mnemosyne:17bcb8030f14a5b5",
+    "memory": "Orchid rollout starts on Tuesday.",
+    "provider": "mnemosyne",
+    "node": "127.0.0.1:18792",
+    "peer_id": "mnemosyne:17bcb8030f14a5b5"
+  }]
+}
+```
+
+The generated id varies. `node` identifies B, `peer_id` is its original id,
+and `id` is the one to use on A.
+
+**Now B stops.** The script repeats the same recall on A and checks the result:
+
+- Without sync: `{"results":[]}`. A never stored the note.
+- With `--sync`: before stopping B, the script triggers one replication run
+  from A with `history: true` and a separate `sync` key issued by B. A now
+  returns the note locally, with a `mnemosyne:` id and no `remote:` prefix.
+
 #### Tune recall with `min_score`
 
 Suppose an agent asks about **A/B testing**. The local store finds a note
@@ -393,11 +471,10 @@ its `local` and `peer` result counts. Peer results include `node` and `peer_id`.
 
 #### Chain limits and deletion
 
-A recall or forget never returns to a gateway it already passed through (each
-forwarded request carries an `X-MSM-Visited` list of per-process node ids), so
-two gateways can chain to each other. It can also traverse at most three peer
-hops. `remember`, `stats`
-and `sleep` stay local. Each node waits for its peer's whole answer, including
+Each forwarded request carries an `X-MSM-Visited` list of per-process node ids.
+If a recall or forget returns to a listed gateway, it stops before accessing
+that store again. A request can traverse at most three peer hops. `remember`,
+`stats` and `sleep` stay local. Each node waits for its peer's whole answer, including
 the peer's own fallback, so the outermost timeout bounds the chain. Give
 nodes further down a shorter `timeout`.
 
@@ -417,7 +494,10 @@ answer while the others are offline. Only Mnemosyne is supported. It builds on
 Mnemosyne's change log: every change to a working memory in the configured
 `mnemosyne.session`, from any writer, becomes an event with a stable id, and
 applying an event twice is harmless. Replicated memories keep session scope
-and their author (`agent_id`). Memories in other sessions are not sent.
+and their author (`agent_id`). The gateway indexes events by session, including
+deletions. It does not export older log entries with unknown session ownership.
+Each session has a distinct sync identity. Use a separate `state_dir` for each
+session so checkpoints and flagged changes stay separate.
 
 One node, the **master**, replicates with every peer in `sync.peers`. Each run
 first pulls from all peers, then pushes to all of them, so a change made on
@@ -498,8 +578,10 @@ memory-sharing-mcp sync decide <id> local   # keep the master's version; or remo
 memory-sharing-mcp sync reset               # recover: replay every change log in full; flags are kept
 ```
 
-A decision of `local` or `remote` also closes the memory's other open
-conflict flags.
+If the master's version changes before a `local` or `remote` decision is
+applied, the gateway preserves the edit and reopens the flag for review.
+A successful decision also closes other conflict flags for the same memory
+and peer.
 
 **Restored stores.** Each cursor is anchored to an event. If a store is
 restored from a backup, replaced, or its change log rewritten, the run stops

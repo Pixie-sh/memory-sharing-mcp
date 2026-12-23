@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="description" content="One shared memory store for Claude Code, Pi, OpenCode, Codex and any other MCP client, behind one authenticated service.">
+<meta name="description" content="Share memory across MCP clients, search a team gateway on demand, or sync Mnemosyne stores for offline work.">
 <title>memory-sharing-mcp</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -48,7 +48,7 @@ p { margin: 0; max-width: 62ch; }
 /* top bar */
 .top { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; flex-wrap: wrap; padding-block: 1.25rem; }
 .top .name { font: 700 1rem var(--body); letter-spacing: -0.01em; text-shadow: var(--split); }
-.top nav { display: flex; gap: 1.5rem; font-size: 0.95rem; }
+.top nav { display: flex; flex-wrap: wrap; gap: 0.6rem 1.5rem; font-size: 0.95rem; }
 .top nav a { text-decoration: none; }
 
 /* hero */
@@ -93,6 +93,13 @@ h3 { font-size: 1.15rem; font-weight: 700; letter-spacing: -0.01em; }
 .owner .down { font: 400 0.8rem var(--mono); color: var(--muted); padding-left: 0.7rem; }
 .panel p { font-size: 0.97rem; color: var(--muted); }
 
+.routes { grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); }
+.routes .row { text-align: center; color: var(--g); }
+.routes .chip { color: var(--ink); }
+.routes a { margin-top: auto; }
+.routes h3 { color: var(--g); }
+.status li span { overflow-wrap: anywhere; }
+
 /* lists of points */
 .points { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); gap: 2rem 2.5rem; }
 .points div { display: flex; flex-direction: column; gap: 0.45rem; min-width: 0; }
@@ -131,6 +138,7 @@ footer { border-top: 1px solid var(--r); box-shadow: 0 -2px 0 -1px var(--b); pad
   <header class="top">
     <span class="name">memory-sharing-mcp</span>
     <nav>
+      <a href="#setups">Setups</a>
       <a href="#how">How it works</a>
       <a href="#connect">Connect</a>
       <a href="https://github.com/pixie-sh/memory-sharing-mcp">GitHub</a>
@@ -139,14 +147,52 @@ footer { border-top: 1px solid var(--r); box-shadow: 0 -2px 0 -1px var(--b); pad
   </header>
 
   <div class="hero">
-    <h1>Every agent CLI remembers. <em>None of them remember the same thing.</em></h1>
-    <p class="lede">memory-sharing-mcp gives Claude Code, Pi, OpenCode, Codex and any other MCP client one shared memory store, behind one authenticated service. What you teach one agent, the next one already knows.</p>
+    <h1>One memory layer for your agents, <em>across tools and machines.</em></h1>
+    <p class="lede">Save a decision in Claude Code. Find it from Pi, OpenCode or Codex on another machine. Share one store, search a trusted peer or sync notes before going offline.</p>
     <div class="cmd">
       <pre id="install-cmd">go install github.com/pixie-sh/memory-sharing-mcp/cmd/memory-sharing-mcp@latest</pre>
       <button type="button" id="copy-install" data-copy="install-cmd">Copy</button>
     </div>
     <p class="fine">Go 1.26+, macOS or Linux. Prebuilt binaries are on the <a href="https://github.com/pixie-sh/memory-sharing-mcp/releases">releases page</a>. MIT licensed.</p>
   </div>
+
+  <section id="setups">
+    <div class="head">
+      <span class="label">Choose a setup</span>
+      <h2>Where should a memory live?</h2>
+      <p>Suppose the team saves “Orchid rollout starts on Tuesday.” What happens when you ask your agent about Orchid?</p>
+    </div>
+    <div class="fig routes">
+      <div class="panel">
+        <h3>01 / Share</h3>
+        <div class="row"><span class="chip">All agents</span><span>→</span><span class="chip">One store</span></div>
+        <p>Claude Code writes the date. Pi reads it immediately through the same gateway. Use one Mnemosyne or mem0 store.</p>
+        <a href="https://github.com/pixie-sh/memory-sharing-mcp#quick-start">Set up a shared store</a>
+      </div>
+      <div class="panel">
+        <h3>02 / Chain</h3>
+        <div class="row"><span class="chip">Personal</span><span>→</span><span class="chip">Team</span></div>
+        <p>Your local search misses. A read-only key lets your gateway ask the team store, even with a different provider. The team sees the query. The note stays there.</p>
+        <a href="https://github.com/pixie-sh/memory-sharing-mcp#chain-a-local-gateway-to-a-shared-store">Configure a peer</a>
+      </div>
+      <div class="panel">
+        <h3>03 / Sync</h3>
+        <div class="row"><span class="chip">Laptop</span><span>↔</span><span class="chip">Server</span></div>
+        <p>Sync your laptop with a home server before you leave. On the train, your agent can still find Tuesday’s date in its local copy. Both stores need Mnemosyne.</p>
+        <a href="https://github.com/pixie-sh/memory-sharing-mcp#replicate-between-gateways">Set up replication</a>
+      </div>
+    </div>
+    <div class="points">
+      <div><h3>Search in both directions</h3><p>Give your laptop and desktop separate read-only keys to each other’s gateways. Either can ask the other on a miss. A visited gateway skips repeated work.</p></div>
+      <div><h3>Search up to three hops</h3><p>Personal → project → team → organization. Each gateway has one <code>next</code> peer. By default, the first nonempty result stops the search.</p></div>
+    </div>
+    <div class="head">
+      <h3>Try it: take the peer offline</h3>
+      <p>From a checkout, run the <a href="https://github.com/pixie-sh/memory-sharing-mcp#try-two-gateways">two-gateway demo</a> with Go, Bash, curl, jq and Mnemosyne. Both runs use temporary stores. Watch the same query return no results with chaining alone, then a local copy with sync.</p>
+      <div class="snippet"><pre>bash lab/two-nodes.sh
+bash lab/two-nodes.sh --sync</pre></div>
+    </div>
+  </section>
 
   <section id="problem">
     <div class="head">
@@ -204,7 +250,7 @@ footer { border-top: 1px solid var(--r); box-shadow: 0 -2px 0 -1px var(--b); pad
       <div><h3>One call at a time</h3><p>Operations reach the provider strictly in order. Recall updates the store too, so even reads are serialized.</p></div>
       <div><h3>No replayed writes</h3><p>If a write's outcome is unknown, the call is reported as <code>indeterminate</code> and never retried automatically.</p></div>
       <div><h3>Every write has an author</h3><p>Each agent can have its own API key. New memories record the key that wrote them as <code>agent_id</code>, and an optional <code>--caller</code> nickname labels each call in the service log, even when agents share a key.</p></div>
-      <div><h3>Roles per key</h3><p>Read-only, read-write and maintenance. Delete and consolidation stay off until you enable them.</p></div>
+      <div><h3>Roles per key</h3><p>Agents use read-only, read-write or maintenance keys. Replication uses a separate sync key. Delete and consolidation stay off until you enable them.</p></div>
       <div><h3>Swappable store</h3><p>Stores plug in as providers. Mnemosyne and mem0 are included; results follow mem0's memory format whichever store is behind it.</p></div>
     </div>
   </section>
@@ -271,7 +317,7 @@ footer { border-top: 1px solid var(--r); box-shadow: 0 -2px 0 -1px var(--b); pad
       <li><span class="tag ok">Works</span><span>Local use on loopback with the Mnemosyne provider, including the macOS service.</span></li>
       <li><span class="tag">New</span><span>The mem0 provider, tested with mem0ai 2.2.1 and a local Qdrant store; not yet run as a long-lived service.</span></li>
       <li><span class="tag">New</span><span>The Linux systemd user unit has run on one Ubuntu 26.04 container, including across a reboot.</span></li>
-      <li><span class="tag">Not yet</span><span>Documented remote access. The service listens on loopback only, so sharing one store across machines means a reverse proxy or tunnel you configure yourself.</span></li>
+      <li><span class="tag">Network</span><span>Gateways listen on loopback. For <a href="https://github.com/pixie-sh/memory-sharing-mcp#across-machines">access across machines</a>, use an SSH tunnel or a TLS reverse proxy.</span></li>
     </ul>
   </section>
 

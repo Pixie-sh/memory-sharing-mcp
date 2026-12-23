@@ -23,7 +23,7 @@ import (
 const (
 	RecallHopHeader = "X-MSM-Hops"
 	// VisitedHeader lists the per-process node IDs a chained request has passed
-	// through, comma-separated, so a request never returns to a node it visited.
+	// through, comma-separated, so a node can skip repeated work.
 	VisitedHeader = "X-MSM-Visited"
 	maxRecallHops = 3
 	// MaxVisited bounds an inbound visited list: one ID per hop, plus the sender.

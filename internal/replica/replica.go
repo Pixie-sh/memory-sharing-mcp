@@ -356,6 +356,16 @@ func flags(events []json.RawMessage, res []applied, count map[string]int) ([]Con
 	return out, nil
 }
 
+func eventID(raw json.RawMessage) string {
+	var ev struct {
+		ID string `json:"event_id"`
+	}
+	if json.Unmarshal(raw, &ev) != nil {
+		return ""
+	}
+	return ev.ID
+}
+
 // settle carries out recorded decisions. Every settlement is a new change on
 // this store, which the push direction then carries to the peer.
 func (r *Runner) settle(ctx context.Context, rep Report) error {
@@ -396,24 +406,44 @@ func (r *Runner) settle(ctx context.Context, rep Report) error {
 				reason = res[0].Reason
 			}
 		case "local", "remote":
-			// Incoming came from the peer on pull and from here on push.
-			winner, loser := c.Incoming, c.Current
-			if (c.Decision == "remote") != (c.Direction == "pull") {
-				winner, loser = loser, winner
+			local, remote := c.Current, c.Incoming
+			if c.Direction == "push" {
+				local, remote = remote, local
 			}
-			var l struct {
-				EventID string `json:"event_id"`
-			}
-			if len(winner) == 0 || len(loser) == 0 || json.Unmarshal(loser, &l) != nil || l.EventID == "" {
+			expected, other := eventID(local), eventID(remote)
+			if expected == "" || other == "" {
 				reason = "no competing version recorded; decide retry or dismiss"
 				break
 			}
-			_, err := r.resolver.Replicate(ctx, gateway.SyncResolve{Event: winner, Parents: []string{l.EventID}})
+			winner := local
+			if c.Decision == "remote" {
+				winner, other = remote, expected
+			}
+			raw, err := r.resolver.Replicate(ctx, gateway.SyncResolve{Event: winner, Parents: []string{other}, ExpectedLocal: expected})
 			if errors.Is(err, gateway.ErrSyncInProgress) || errors.Is(err, gateway.ErrBusy) {
 				return err
 			}
 			if err != nil {
 				reason = "resolve failed: " + err.Error()
+				break
+			}
+			var result struct {
+				Stale   bool
+				Current json.RawMessage
+				EventID string `json:"event_id"`
+			}
+			if json.Unmarshal(raw, &result) != nil || (!result.Stale && result.EventID == "") {
+				reason = "malformed resolution result"
+			} else if result.Stale {
+				if eventID(result.Current) == "" {
+					reason = "local version missing; decide retry or dismiss"
+					break
+				}
+				if err := r.db.refresh(c.ID, result.Current); err != nil {
+					return err
+				}
+				count["reflagged"]++
+				continue
 			}
 		}
 		if err := r.db.settled(c.ID, reason); err != nil {

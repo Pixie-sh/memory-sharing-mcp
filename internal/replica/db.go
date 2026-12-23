@@ -214,6 +214,15 @@ func (d *DB) settled(id int64, reason string) error {
 	return err
 }
 
+// refresh reopens a stale decision with the master's newest version.
+func (d *DB) refresh(id int64, local json.RawMessage) error {
+	_, err := d.db.Exec(`UPDATE conflicts SET status = 'open', decision = '', reason = 'local version changed; review again',
+		current = CASE WHEN direction = 'pull' THEN ? ELSE current END,
+		incoming = CASE WHEN direction = 'push' THEN ? ELSE incoming END
+		WHERE id = ? AND status = 'decided'`, string(local), string(local), id)
+	return err
+}
+
 // reflag turns a retried error that now conflicts into an open conflict.
 func (d *DB) reflag(id int64, current json.RawMessage) error {
 	_, err := d.db.Exec(`UPDATE conflicts SET kind = 'conflict', reason = '', current = ?, status = 'open', decision = '' WHERE id = ?`, nullJSON(current), id)

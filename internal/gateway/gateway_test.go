@@ -299,6 +299,15 @@ func TestBackendArgs(t *testing.T) {
 	}
 }
 
+func TestVisitedForgetSkipsProvider(t *testing.T) {
+	f := &fake{}
+	g, _ := open(t, Config{AllowForget: true, Next: &RecallPeer{self: "here"}}, allKeys(), f)
+	_, err := g.Do(t.Context(), admin, Forget{ID: "memory:m1", Visited: []string{"here"}})
+	if !errors.Is(err, ErrNotFound) || len(f.opsSeen()) != 0 {
+		t.Fatalf("visited forget: %v, calls %v", err, f.opsSeen())
+	}
+}
+
 func TestCallsNeverOverlap(t *testing.T) {
 	f := &fake{call: func(context.Context, string, any) (json.RawMessage, error) {
 		runtime.Gosched()

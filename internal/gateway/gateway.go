@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -91,11 +92,11 @@ type (
 		Deletes bool
 	}
 	// SyncResolve settles a flagged change with a new local change carrying
-	// Event's content that supersedes Event, Parents, and the local latest
-	// version. It holds the apply lock.
+	// Event's content only if ExpectedLocal is still current.
 	SyncResolve struct {
-		Event   json.RawMessage
-		Parents []string
+		Event         json.RawMessage
+		Parents       []string
+		ExpectedLocal string
 	}
 )
 
@@ -306,6 +307,18 @@ func (g *Gateway) Do(ctx context.Context, key keys.Key, op Op) (json.RawMessage,
 	}
 	if !permitted(g.cfg, key.Role, op.name()) {
 		return nil, fmt.Errorf("%w: role %s may not %s", ErrForbidden, key.Role, op.name())
+	}
+	if n := g.cfg.Next; n != nil {
+		switch o := op.(type) {
+		case Recall:
+			if slices.Contains(o.Visited, n.self) {
+				return json.RawMessage(`{"results":[]}`), nil
+			}
+		case Forget:
+			if slices.Contains(o.Visited, n.self) {
+				return nil, ErrNotFound
+			}
+		}
 	}
 	if a, ok := op.(SyncApply); ok {
 		if a.Policy == "last_writer_wins" && !g.cfg.SyncLastWriterWins {
@@ -736,7 +749,7 @@ func prepare(key keys.Key, op Op, name string) (any, error) {
 		if len(o.Event) == 0 || len(o.Parents) > 8 {
 			return nil, invalid("event is required, with at most 8 parents")
 		}
-		return map[string]any{"event": o.Event, "parents": o.Parents}, nil
+		return map[string]any{"event": o.Event, "parents": o.Parents, "expected_local": o.ExpectedLocal}, nil
 	default:
 		return nil, invalid("unknown operation")
 	}

@@ -26,6 +26,7 @@ type fakeStore struct {
 	conflicts map[string]bool
 	failApply int // transient failures before apply succeeds
 	resolved  []gateway.SyncResolve
+	stale     bool
 }
 
 func newFake(device string) *fakeStore {
@@ -104,6 +105,9 @@ func (f *fakeStore) Replicate(_ context.Context, op gateway.Op) (json.RawMessage
 	f.mu.Lock()
 	f.resolved = append(f.resolved, r)
 	f.mu.Unlock()
+	if f.stale {
+		return json.RawMessage(`{"stale":true,"current":{"event_id":"new","memory_id":"m1"}}`), nil
+	}
 	return json.RawMessage(`{"event_id":"r"}`), nil
 }
 
@@ -191,6 +195,43 @@ func TestConflictFlaggedAndSettled(t *testing.T) {
 	}
 	if cs, _ = db.Conflicts(false); len(cs) != 0 {
 		t.Fatalf("still open: %+v", cs)
+	}
+}
+
+func TestStaleDecisionReopensWithLatestLocalVersion(t *testing.T) {
+	for _, dir := range []string{"pull", "push"} {
+		t.Run(dir, func(t *testing.T) {
+			db := openDB(t)
+			local, remote := newFake("L"), newFake("R")
+			if dir == "pull" {
+				remote.write("peer", "m1")
+				local.conflicts["m1"] = true
+			} else {
+				local.write("cur-L", "m1")
+				remote.conflicts["m1"] = true
+			}
+			r := newRunner(t, db, local, remote, Options{History: true, Direction: dir})
+			if _, err := r.Run(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			local.stale = true
+			for i, version := range []string{"cur-L", "new"} {
+				cs, err := db.Conflicts(false)
+				if err != nil || len(cs) != 1 || cs[0].Status != "open" || cs[0].Decision != "" {
+					t.Fatalf("open flags: %v %v", cs, err)
+				}
+				if err := db.Decide(cs[0].ID, "remote"); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := r.Run(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if len(local.resolved) != i+1 || local.resolved[i].ExpectedLocal != version {
+					t.Fatalf("want local version %s, got %+v", version, local.resolved)
+				}
+				local.stale = false
+			}
+		})
 	}
 }
 

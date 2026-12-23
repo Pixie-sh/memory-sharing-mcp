@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -79,6 +80,18 @@ func TestRealMissingDatabase(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(dir, "mnemosyne.db")); !os.IsNotExist(statErr) {
 		t.Fatal("backend created a database for a missing store")
+	}
+}
+
+func TestRealSync(t *testing.T) {
+	py := os.Getenv("MSM_TEST_PYTHON")
+	if py == "" {
+		t.Skip("set MSM_TEST_PYTHON")
+	}
+	cmd := exec.CommandContext(t.Context(), py, "-I", "sync_test.py", TestedVersion)
+	cmd.Env = append(os.Environ(), "HOME="+t.TempDir(), "HF_HUB_OFFLINE=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("sync: %v\n%s", err, out)
 	}
 }
 

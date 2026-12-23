@@ -7,6 +7,7 @@ stdout, strictly one request in flight. The first response (id 0) reports
 readiness or a startup failure. Validation and policy live in the Go gateway;
 this script maps each request to one Mnemosyne call.
 """
+import hashlib
 import json
 import math
 import os
@@ -120,19 +121,21 @@ SyncEvent = _LazyEvent()
 
 
 def engine():
-    # Mnemosyne's own event log: discover_local_mutations turns every change of
-    # this session's working memories (from any writer) into an event with a
-    # stable id. Applying is ours (sync_apply), not push_changes, which decides
-    # conflicts by timestamp.
     global _engine
     if _engine is None:
         from mnemosyne.core.sync import SyncEngine  # noqa: E402  # pyright: ignore[reportMissingImports]
 
         # Clock skew matters only to last_writer_wins; keep its window small.
         e = SyncEngine(reader, allow_unscoped_sync=True, max_future_skew_seconds=60)
-        # The engine reads every session; replicate only the configured one.
-        # Instance attributes shadow its methods.
-        e._working_payloads = lambda: _session_payloads(e)
+        # Mnemosyne's native discovery compares all sessions. Only index events
+        # created here: older, unscoped events cannot be attributed safely.
+        e.device_id += "-" + hashlib.sha256(SESSION.encode()).hexdigest()[:32]
+        e.conn.execute("""CREATE TABLE IF NOT EXISTS msm_events (
+            seq INTEGER PRIMARY KEY, session TEXT NOT NULL, event_id TEXT UNIQUE NOT NULL,
+            memory_id TEXT NOT NULL, fingerprint TEXT)""")
+        e.conn.execute("""CREATE INDEX IF NOT EXISTS msm_versions
+                          ON msm_events(session, memory_id, seq) WHERE fingerprint IS NOT NULL""")
+        e._state_set = lambda mid, fp, op, eid, ts: _index(e, mid, eid, fp)
         e._working_payload = lambda memory_id: _session_payloads(e, memory_id).get(memory_id)
         _engine = e
     return _engine
@@ -169,6 +172,35 @@ def _session_payloads(e, memory_id=None):
     return out
 
 
+def _index(e, mid, event_id, fingerprint=None):
+    # A null fingerprint records a known event without making it current.
+    e.conn.execute("INSERT INTO msm_events(session, event_id, memory_id, fingerprint) VALUES (?, ?, ?, ?)",
+                   (SESSION, event_id, mid, fingerprint))
+
+
+def _discover(e, mid=None):
+    """Record changes under the caller's write lock, including local deletions."""
+    current = _session_payloads(e, mid)
+    if mid is None:
+        rows = e.conn.execute("""SELECT memory_id, fingerprint, event_id, MAX(seq) FROM msm_events
+                                 WHERE session = ? AND fingerprint IS NOT NULL GROUP BY memory_id""", (SESSION,))
+        previous = {r[0]: r for r in rows}
+    else:
+        state = _state(e, mid)
+        previous = {mid: state} if state else {}
+    for key in sorted(current.keys() | previous.keys()):
+        payload = current.get(key)
+        fp = e._payload_fingerprint(payload) if payload else ""
+        old = previous.get(key)
+        if old and old["fingerprint"] == fp:
+            continue
+        op = "UPDATE" if old and old["fingerprint"] else "CREATE"
+        ev = e.log_event(key, op if payload else "DELETE", payload=payload or {"deleted": True},
+                         importance=float(payload.get("importance") or 0.5) if payload else 0.5,
+                         parent_event_ids=[old["event_id"]] if old else [], commit=False)
+        _index(e, key, ev.event_id, fp)
+
+
 def _parents(ev):
     try:
         p = json.loads(ev.parent_event_ids or "[]")
@@ -182,7 +214,8 @@ def _ancestors(e, event_id, limit=10000):
     Parent ids count even when the parent event itself never reached here."""
     seen, stack = set(), [event_id]
     while stack and len(seen) < limit:
-        row = e.conn.execute("SELECT parent_event_ids FROM memory_events WHERE event_id = ?", (stack.pop(),)).fetchone()
+        row = e.conn.execute("""SELECT parent_event_ids FROM memory_events JOIN msm_events USING(event_id)
+                                WHERE session = ? AND event_id = ?""", (SESSION, stack.pop())).fetchone()
         try:
             parents = json.loads(row[0] or "[]") if row else []
         except (TypeError, ValueError):
@@ -218,13 +251,15 @@ def _known(e, event_id):
 
 def _state(e, memory_id):
     return e.conn.execute(
-        "SELECT fingerprint, last_operation, event_id FROM sync_memory_state WHERE memory_id = ?",
-        (memory_id,),
+        """SELECT fingerprint, operation AS last_operation, event_id FROM msm_events
+           JOIN memory_events USING(event_id) WHERE session = ? AND msm_events.memory_id = ?
+           AND fingerprint IS NOT NULL ORDER BY seq DESC LIMIT 1""", (SESSION, memory_id),
     ).fetchone()
 
 
 def _event(e, event_id):
-    row = e.conn.execute("SELECT * FROM memory_events WHERE event_id = ?", (event_id,)).fetchone()
+    row = e.conn.execute("""SELECT memory_events.* FROM memory_events JOIN msm_events USING(event_id)
+                            WHERE session = ? AND event_id = ?""", (SESSION, event_id)).fetchone()
     return SyncEvent.from_row(dict(row)).to_dict() if row else None
 
 
@@ -237,23 +272,25 @@ def sync_changes(a):
     event anchors the position, so a log that was restored or rewritten under
     the cursor fails with CursorMismatch instead of silently skipping changes."""
     e = engine()
-    e.discover_local_mutations()
+    with e.conn:
+        e.conn.execute("BEGIN IMMEDIATE")
+        _discover(e)
     if a.get("tail"):
-        row = e.conn.execute("SELECT rowid, event_id FROM memory_events ORDER BY rowid DESC LIMIT 1").fetchone()
+        row = e.conn.execute("SELECT seq, event_id FROM msm_events WHERE session = ? ORDER BY seq DESC LIMIT 1", (SESSION,)).fetchone()
         return {"events": [], "next_cursor": f"{row[0]}:{row[1]}" if row else "0", "has_more": False}
     cursor = a.get("cursor") or "0"
     seq, _, anchor = cursor.partition(":")
     if not seq.isdigit() or (seq != "0" and not anchor):
         raise ValueError("malformed cursor")
     if int(seq):
-        row = e.conn.execute("SELECT event_id FROM memory_events WHERE rowid = ?", (int(seq),)).fetchone()
+        row = e.conn.execute("SELECT event_id FROM msm_events WHERE session = ? AND seq = ?", (SESSION, int(seq))).fetchone()
         if row is None or row[0] != anchor:
             raise CursorMismatch("the change log no longer holds the cursor's event")
     rows = e.conn.execute(
-        """SELECT rowid AS seq, * FROM memory_events
-           WHERE rowid > ? AND apply_state IN ('applied', 'relayed') AND device_id != ?
-           ORDER BY rowid LIMIT ?""",
-        (int(seq), a.get("exclude_device") or "", a["limit"] + 1),
+        """SELECT seq, memory_events.* FROM msm_events JOIN memory_events USING(event_id)
+           WHERE session = ? AND seq > ? AND apply_state IN ('applied', 'relayed') AND device_id != ?
+           ORDER BY seq LIMIT ?""",
+        (SESSION, int(seq), a.get("exclude_device") or "", a["limit"] + 1),
     ).fetchall()
     more = len(rows) > a["limit"]
     rows = rows[: a["limit"]]
@@ -295,24 +332,28 @@ def _materialize(e, ev, payload, embedding):
         )
 
 
-def _record(e, ev, state, payload=None):
-    """Log ev without touching the memory; with payload, as this store's version."""
+def _record(e, ev, state):
+    e._insert_incoming_event(ev, state)
+    _index(e, ev.memory_id, ev.event_id)
+
+
+def _lock_memory(e, mid):
     e.conn.execute("BEGIN IMMEDIATE")
-    try:
-        e._insert_incoming_event(ev, state)
-        if payload is not None:
-            e._state_set(ev.memory_id, e._payload_fingerprint(payload), ev.operation, ev.event_id, ev.timestamp)
-        e.conn.commit()
-    except Exception:
-        e.conn.rollback()
-        raise
+    row = e.conn.execute("SELECT session_id FROM main.working_memory WHERE id = ?", (mid,)).fetchone()
+    if row and row[0] != SESSION:
+        raise ValueError("memory id belongs to another session")
+    _discover(e, mid)
+    return _state(e, mid)
 
 
 def _apply_one(e, ev, policy):
     from mnemosyne.core.sync import _event_sort_key  # noqa: E402  # pyright: ignore[reportMissingImports]
 
     payload = e._sanitize_sync_payload(e._decode_payload(ev) or {})
-    st = _state(e, ev.memory_id)
+    embedding = None if ev.operation == "DELETE" else e._prepare_embedding(payload)
+    st = _lock_memory(e, ev.memory_id)
+    if _known(e, ev.event_id):
+        return {"status": "duplicate"}
     # Ancestry, not clocks: a change that builds on this store's version (or
     # a memory new here) applies; anything else diverged.
     if st is not None and st["event_id"] and not _builds_on_current(e, ev, st):
@@ -334,22 +375,13 @@ def _apply_one(e, ev, policy):
         if _event_sort_key(SyncEvent.from_dict(current)) >= _event_sort_key(ev):
             _record(e, ev, "conflict")
             return {"status": "stale"}  # last-writer-wins: the local change is later
-    embedding = None if ev.operation == "DELETE" else e._prepare_embedding(payload)
-    e.conn.execute("BEGIN IMMEDIATE")
-    try:
-        e._insert_incoming_event(ev, "applied")
-        _materialize(e, ev, {} if ev.operation == "DELETE" else payload, embedding)
-        e.conn.commit()
-    except Exception:
-        e.conn.rollback()
-        raise
+    e._insert_incoming_event(ev, "applied")
+    _materialize(e, ev, {} if ev.operation == "DELETE" else payload, embedding)
     return {"status": "applied"}
 
 
 def sync_apply(a):
     e = engine()
-    # Local edits become events first, so a concurrent edit is visible below.
-    e.discover_local_mutations()
     out = []
     for raw in a["events"]:
         res = {"event_id": str(raw.get("event_id") or "") if isinstance(raw, dict) else ""}
@@ -360,7 +392,8 @@ def sync_apply(a):
             elif ev.operation == "DELETE" and not a.get("deletes"):
                 res["status"] = "skipped"  # deletions stay local unless enabled
             else:
-                res.update(_apply_one(e, ev, a["policy"]))
+                with e.conn:
+                    res.update(_apply_one(e, ev, a["policy"]))
         except Exception as ex:
             if e.conn.in_transaction:
                 e.conn.rollback()
@@ -370,38 +403,28 @@ def sync_apply(a):
 
 
 def sync_resolve(a):
-    """Settle a flagged event: write its content as a new local event whose
-    parents include it, the given parents, and this store's latest version, so
-    it supersedes all of them on every node."""
+    """Resolve only the two reviewed versions, never an intervening edit."""
     e = engine()
-    e.discover_local_mutations()
     ev = _validate(e, a["event"])
     payload = e._sanitize_sync_payload(e._decode_payload(ev) or {})
     delete = ev.operation == "DELETE"
     embedding = None if delete else e._prepare_embedding(payload)
-    latest = e._latest_event(ev.memory_id)
-    parents = [ev.event_id, *[p for p in a.get("parents") or [] if isinstance(p, str) and p]]
-    st = _state(e, ev.memory_id)
-    for p in (latest.event_id if latest else None, st["event_id"] if st else None):
-        if p and p not in parents:
-            parents.append(p)
-    e.conn.execute("BEGIN IMMEDIATE")
-    try:
+    parents = [ev.event_id, *a["parents"]]
+    with e.conn:
+        st = _lock_memory(e, ev.memory_id)
+        if not st or st["event_id"] != a["expected_local"]:
+            return {"stale": True, "current": _event(e, st["event_id"]) if st else None}
         if not _known(e, ev.event_id):
-            e._insert_incoming_event(ev, "conflict")
+            _record(e, ev, "conflict")
         new = e.log_event(
             ev.memory_id,
-            "DELETE" if delete else ("UPDATE" if latest is not None else "CREATE"),
+            "DELETE" if delete else "UPDATE",
             payload={"deleted": True} if delete else payload,
             importance=float(payload.get("importance") or ev.importance or 0.5),
             parent_event_ids=parents,
             commit=False,
         )
         _materialize(e, new, {} if delete else payload, embedding)
-        e.conn.commit()
-    except Exception:
-        e.conn.rollback()
-        raise
     return {"event_id": new.event_id}
 
 

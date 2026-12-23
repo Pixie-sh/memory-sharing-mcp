@@ -20,9 +20,11 @@ also lists the pull requests and commits it contains.
   keeps cursors and flagged changes in `<state_dir>/sync.db`; concurrent
   edits are flagged for a human (`sync conflicts`, `sync decide`) or settled
   by `last_writer_wins`. Deletions stay local unless both sides opt in.
+  The gateway checks for external edits under the write lock and reopens
+  stale decisions instead of overwriting newer local versions.
   Applying a batch refuses other work with `429 sync_in_progress`.
 - `sync` key role, limited to `/v1/sync/*`.
-- Chained recall and forget never return to a gateway already visited
+- Chained recall and forget skip stores already visited
   (`X-MSM-Visited`), so two gateways can chain to each other. A peer result
   identical to a local one (same id and content) is dropped.
 
@@ -31,7 +33,9 @@ also lists the pull requests and commits it contains.
   provider scores when available and identifies peer results by origin.
   Forget follows the same chain when the id is not found locally, or when it
   is a peer result's `remote:` id.
-- Landing page, `docs/index.html`, for GitHub Pages.
+- A two-gateway demo (`bash lab/two-nodes.sh`, optionally `--sync`) shows
+  what recall returns before and after a peer goes offline. The README and
+  GitHub Pages site compare sharing, chaining and replication.
 - Caller nickname in the service log: `mcp serve --caller NAME` (or
   `MSM_CALLER`), or an `X-Caller` header on HTTP, adds `caller` to each `call`
   log line. It is self-reported and does not affect authorization.
