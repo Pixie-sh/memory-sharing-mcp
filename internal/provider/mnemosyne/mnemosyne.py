@@ -163,11 +163,12 @@ def _session_payloads(e, memory_id=None):
     for row in e.conn.execute(q + " ORDER BY id", params).fetchall():
         author = row["msm_author"]
         mid, p = e._row_to_payload(row)  # sanitizing drops msm_author
-        if author:
-            meta = _meta(p.get("metadata_json"))
-            if "msm_author" not in meta:
+        meta = _meta(p.get("metadata_json"))
+        if meta.get("msm_author") != author:  # the stored author wins
+            meta.pop("msm_author", None)
+            if author:
                 meta["msm_author"] = author
-                p["metadata_json"] = json.dumps(meta, sort_keys=True, separators=(",", ":"))
+            p["metadata_json"] = json.dumps(meta, sort_keys=True, separators=(",", ":"))
         out[mid] = p
     return out
 
@@ -245,8 +246,13 @@ def _builds_on_current(e, ev, st):
     return False
 
 
-def _known(e, event_id):
-    return e.conn.execute("SELECT 1 FROM memory_events WHERE event_id = ?", (event_id,)).fetchone() is not None
+def _known(e, ev):
+    """Whether ev is already logged. An ID reused for other contents is an
+    error: calling it a duplicate would drop the change."""
+    row = e.conn.execute("SELECT event_hash FROM memory_events WHERE event_id = ?", (ev.event_id,)).fetchone()
+    if row and row[0] and row[0].lower() != ev.event_hash:
+        raise ValueError("event_id is already used by a different event")
+    return row is not None
 
 
 def _state(e, memory_id):
@@ -330,6 +336,10 @@ def _materialize(e, ev, payload, embedding):
             "UPDATE main.working_memory SET scope = 'session', author_id = COALESCE(?, author_id) WHERE id = ?",
             (_meta(payload.get("metadata_json")).get("msm_author"), ev.memory_id),
         )
+        # The apply fingerprinted the row before its author was set; redo it, or
+        # the next discovery reports a change nobody made.
+        e.conn.execute("UPDATE msm_events SET fingerprint = ? WHERE event_id = ?",
+                       (e._payload_fingerprint(e._working_payload(ev.memory_id)), ev.event_id))
 
 
 def _record(e, ev, state):
@@ -352,7 +362,7 @@ def _apply_one(e, ev, policy):
     payload = e._sanitize_sync_payload(e._decode_payload(ev) or {})
     embedding = None if ev.operation == "DELETE" else e._prepare_embedding(payload)
     st = _lock_memory(e, ev.memory_id)
-    if _known(e, ev.event_id):
+    if _known(e, ev):
         return {"status": "duplicate"}
     # Ancestry, not clocks: a change that builds on this store's version (or
     # a memory new here) applies; anything else diverged.
@@ -387,7 +397,7 @@ def sync_apply(a):
         res = {"event_id": str(raw.get("event_id") or "") if isinstance(raw, dict) else ""}
         try:
             ev = _validate(e, raw)
-            if _known(e, ev.event_id):
+            if _known(e, ev):
                 res["status"] = "duplicate"
             elif ev.operation == "DELETE" and not a.get("deletes"):
                 res["status"] = "skipped"  # deletions stay local unless enabled
@@ -414,7 +424,7 @@ def sync_resolve(a):
         st = _lock_memory(e, ev.memory_id)
         if not st or st["event_id"] != a["expected_local"]:
             return {"stale": True, "current": _event(e, st["event_id"]) if st else None}
-        if not _known(e, ev.event_id):
+        if not _known(e, ev):
             _record(e, ev, "conflict")
         new = e.log_event(
             ev.memory_id,

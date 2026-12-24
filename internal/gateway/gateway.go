@@ -401,7 +401,9 @@ func (g *Gateway) forgetRemote(key keys.Key, ctx context.Context, f Forget) (jso
 	}
 	id := f.ID
 	if n := g.cfg.Next; n != nil {
-		if peerID, ok := strings.CutPrefix(rest, n.node+":"); ok && peerID != "" {
+		// The peer's own ID is "<provider>:<id>"; more colons mean another node
+		// on the same host, such as this peer's name plus a port.
+		if peerID, ok := strings.CutPrefix(rest, n.node+":"); ok && strings.Count(peerID, ":") == 1 {
 			id = peerID // the peer's own ID; nodes further on get it unchanged
 		}
 	}

@@ -33,6 +33,7 @@ func TestForgetChain(t *testing.T) {
 		{name: "hop limit", local: `{}`, id: "memory:m1", hops: "3", wantStatus: 404},
 		{name: "malformed hop header", local: `{}`, id: "memory:m1", hops: "abc", wantStatus: 404},
 		{name: "other node id forwarded unchanged", local: `{}`, id: "remote:OTHER:memory:p9", peer: "ok", wantStatus: 200, wantPeerID: "remote:OTHER:memory:p9"},
+		{name: "same host, other port forwarded unchanged", local: `{}`, id: "remote:NODE:8443:memory:p9", peer: "ok", wantStatus: 200, wantPeerID: "remote:NODE:8443:memory:p9"},
 		{name: "peer 401 is forbidden", local: `{}`, id: "memory:m1", peer: "401", wantStatus: 403, wantPeerID: "memory:m1"},
 		{name: "peer 500 is indeterminate", local: `{}`, id: "memory:m1", peer: "500", wantStatus: 502, wantPeerID: "memory:m1"},
 		{name: "peer timeout", local: `{}`, id: "memory:m1", peer: "timeout", fast: true, wantStatus: 502, wantPeerID: "memory:m1"},
@@ -101,7 +102,7 @@ func TestForgetChain(t *testing.T) {
 			if status != tc.wantStatus {
 				t.Fatalf("status %d body %s, want %d", status, body, tc.wantStatus)
 			}
-			if tc.wantPeerID != "" && gotID.Load() != tc.wantPeerID {
+			if tc.wantPeerID != "" && gotID.Load() != strings.Replace(tc.wantPeerID, "NODE", strings.TrimPrefix(peer.URL, "http://"), 1) {
 				t.Fatalf("peer got id %v, want %s", gotID.Load(), tc.wantPeerID)
 			}
 			if status == http.StatusOK && calls.Load() > 0 && !strings.Contains(body, `"node":"`+strings.TrimPrefix(peer.URL, "http://")+`"`) {

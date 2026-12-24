@@ -1,4 +1,5 @@
 """Real-provider regression tests invoked by TestRealSync, with an isolated HOME."""
+import json
 import os
 import runpy
 import sqlite3
@@ -45,7 +46,18 @@ with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
     # Restart after a lost acknowledgement and replay the same event.
     b = store(dst, "alpha")
     apply(b, create, "duplicate")
+    # A reused event ID with other content must not pass as a duplicate.
+    apply(b, dict(create, payload=create["payload"].replace("original", "forged"), event_hash=""), "error")
     assert changes(b)["events"] == [create]
+    # The stored author wins over an msm_author already in the metadata.
+    conn = a["engine"]().conn
+    with conn:
+        conn.execute("""UPDATE working_memory SET metadata_json = '{"msm_author":"someone-else"}' WHERE id = ?""", (mid,))
+    exported = a["_session_payloads"](a["engine"](), mid)[mid]
+    assert json.loads(exported["metadata_json"])["msm_author"] == "test", exported
+    with conn:
+        conn.execute("UPDATE working_memory SET metadata_json = ? WHERE id = ?",
+                     (json.loads(create["payload"])["metadata_json"], mid))
     edit(a["engine"]().conn, "remote edit")
     update, = changes(a, page["next_cursor"])["events"]
     apply(store(dst, "beta"), update, "error")
@@ -64,6 +76,13 @@ with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
     b["sync_resolve"]({"event": update, "parents": [current], "expected_local": current})
     assert engine._working_payload(mid)["content"] == "remote edit"
     writer.close()
+
+    # Applying another author must not look like a local edit afterwards.
+    with engine.conn:
+        engine.conn.execute("UPDATE working_memory SET author_id = 'older' WHERE id = ?", (mid,))
+    tail = changes(b)["events"][-1]
+    new = b["sync_resolve"]({"event": update, "parents": [tail["event_id"]], "expected_local": tail["event_id"]})
+    assert changes(b)["events"][-1]["event_id"] == new["event_id"]
 
     winner = changes(b)["events"][-1]
     apply(a, winner, "applied")

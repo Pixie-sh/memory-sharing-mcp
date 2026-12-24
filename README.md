@@ -591,7 +591,8 @@ including each store's own changes, so changes a restore lost come back.
 
 Anyone who can read any synced store can read the replicated memories, and
 disabling sync does not remove copies already made. A `sync` key can read and
-write the whole synced session; keep it on the tunnel only.
+write the whole synced session, including which key each memory is attributed
+to; keep it on the tunnel only.
 
 To try it, `lab/` runs five simulated devices in Docker, chained in a ring,
 with one master: `lab/lab.sh up`, then `lab/lab.sh logs`, `lab/lab.sh sync`,
