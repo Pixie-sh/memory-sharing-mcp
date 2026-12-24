@@ -1,7 +1,8 @@
 // Package provider defines the contract between the gateway and a memory
 // provider: the store-specific process or library that runs memory operations.
 // The gateway owns validation, authorization, queueing, and restarts; a provider
-// only maps each operation to its store. Mnemosyne is in package mnemosyne.
+// only maps each operation to its store. Mnemosyne and mem0 are in packages
+// mnemosyne and mem0; package pyproc runs providers written as a Python script.
 package provider
 
 import (
@@ -39,6 +40,7 @@ type Memory struct {
 	ID        string         `json:"id"`
 	Memory    string         `json:"memory"`
 	Provider  string         `json:"provider,omitempty"`
+	Score     *float64       `json:"score,omitempty"` // provider-local ranking signal
 	CreatedAt string         `json:"created_at,omitempty"`
 	UpdatedAt string         `json:"updated_at,omitempty"`
 	AgentID   string         `json:"agent_id,omitempty"`
