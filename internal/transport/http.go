@@ -11,6 +11,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,7 +24,11 @@ import (
 )
 
 const (
-	maxBody       = 256 << 10 // REST and MCP: fits maximal content even with every byte JSON-escaped, plus framing
+	maxBody     = 256 << 10 // REST and MCP: fits maximal content even with every byte JSON-escaped, plus framing
+	maxSyncBody = 32 << 20  // one sync batch of up to gateway.MaxSyncBatch changes
+	// retryAfter is the Retry-After, in seconds, sent while a sync batch holds the store.
+	// shortcut: fixed; make it configurable if batches routinely take longer.
+	retryAfter    = "5"
 	indeterminate = "the operation may or may not have been applied; do not retry blindly"
 	// CallerHeader carries an optional, self-reported caller nickname for the logs.
 	// It is not authenticated: the key decides what a caller may do.
@@ -48,6 +54,10 @@ func Handler(g *gateway.Gateway, ks *keys.Set, log *slog.Logger) http.Handler {
 	mux.Handle("POST /v1/stats", xo.Handler(rest(g, ks, log, "stats", statsInput.op)))
 	mux.Handle("POST /v1/forget", xo.Handler(rest(g, ks, log, "forget", forgetInput.op)))
 	mux.Handle("POST /v1/sleep", xo.Handler(rest(g, ks, log, "sleep", sleepInput.op)))
+	// Replication, for sync keys only; the bodies carry whole batches of changes.
+	mux.Handle("POST /v1/sync/info", xo.Handler(restLimit(g, ks, log, "sync_info", func(struct{}) gateway.Op { return gateway.SyncInfo{} }, maxBody)))
+	mux.Handle("POST /v1/sync/changes", xo.Handler(restLimit(g, ks, log, "sync_changes", syncChangesInput.op, maxBody)))
+	mux.Handle("POST /v1/sync/apply", xo.Handler(restLimit(g, ks, log, "sync_apply", syncApplyInput.op, maxSyncBody)))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		io.WriteString(w, "ok")
 	})
@@ -111,6 +121,11 @@ func bearerKey(ks *keys.Set, r *http.Request) (keys.Key, bool) {
 // rest authenticates the request, decodes the body into In, and runs the operation.
 // Each request logs one line.
 func rest[In any](g *gateway.Gateway, ks *keys.Set, log *slog.Logger, name string, mk func(In) gateway.Op) http.Handler {
+	return restLimit(g, ks, log, name, mk, maxBody)
+}
+
+// restLimit is rest with a body limit of limit bytes.
+func restLimit[In any](g *gateway.Gateway, ks *keys.Set, log *slog.Logger, name string, mk func(In) gateway.Op, limit int64) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		caller := callerOf(r.Header)
@@ -121,7 +136,7 @@ func rest[In any](g *gateway.Gateway, ks *keys.Set, log *slog.Logger, name strin
 			return
 		}
 		var in In
-		if err := decode(w, r, &in); err != nil {
+		if err := decode(w, r, &in, limit); err != nil {
 			status, class, msg := http.StatusBadRequest, "validation", "body must be one JSON object with only the documented fields"
 			var tooLarge *http.MaxBytesError
 			if errors.As(err, &tooLarge) {
@@ -131,9 +146,36 @@ func rest[In any](g *gateway.Gateway, ks *keys.Set, log *slog.Logger, name strin
 			logCall(log, "rest", name, key.ID, caller, class, start)
 			return
 		}
-		raw, err := g.Do(r.Context(), key, mk(in))
+		op := mk(in)
+		hops := 0
+		if vals := r.Header.Values(gateway.RecallHopHeader); len(vals) != 0 {
+			n, err := strconv.Atoi(vals[0])
+			if len(vals) != 1 || err != nil || n < 0 {
+				n = -1 // malformed hop markers never restart the chain
+			}
+			hops = n
+		}
+		var visited []string
+		if vals := r.Header.Values(gateway.VisitedHeader); len(vals) != 0 {
+			visited = strings.Split(vals[0], ",")
+			if len(vals) != 1 || len(vals[0]) > 1024 || len(visited) > gateway.MaxVisited || slices.Contains(visited, "") {
+				hops, visited = -1, nil // as for a malformed hop marker
+			}
+		}
+		switch o := op.(type) {
+		case gateway.Recall:
+			o.Hops, o.Visited = hops, visited
+			op = o
+		case gateway.Forget:
+			o.Hops, o.Visited = hops, visited
+			op = o
+		}
+		raw, err := g.Do(r.Context(), key, op)
 		if err != nil {
 			class, status, msg := outcome(err)
+			if class == "sync_in_progress" {
+				w.Header().Set("Retry-After", retryAfter)
+			}
 			writeError(w, status, class, msg)
 			logCall(log, "rest", name, key.ID, caller, class, start)
 			return
@@ -146,8 +188,8 @@ func rest[In any](g *gateway.Gateway, ks *keys.Set, log *slog.Logger, name strin
 
 // decode reads exactly one JSON object of at most maxBody bytes with no unknown
 // fields. An empty body decodes as the zero value.
-func decode(w http.ResponseWriter, r *http.Request, v any) error {
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody))
+func decode(w http.ResponseWriter, r *http.Request, v any, limit int64) error {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil && !errors.Is(err, io.EOF) {
 		return err
@@ -167,8 +209,12 @@ func outcome(err error) (class string, status int, msg string) {
 	switch {
 	case errors.Is(err, gateway.ErrValidation):
 		return "validation", http.StatusBadRequest, err.Error()
+	case errors.Is(err, gateway.ErrNotFound):
+		return "not_found", http.StatusNotFound, err.Error()
 	case errors.Is(err, gateway.ErrForbidden):
 		return "forbidden", http.StatusForbidden, err.Error()
+	case errors.Is(err, gateway.ErrSyncInProgress):
+		return "sync_in_progress", http.StatusTooManyRequests, "a sync batch is being applied; retry in a few seconds"
 	case errors.Is(err, gateway.ErrBusy):
 		return "busy", http.StatusTooManyRequests, err.Error()
 	case errors.Is(err, gateway.ErrUnavailable), errors.Is(err, gateway.ErrShuttingDown):

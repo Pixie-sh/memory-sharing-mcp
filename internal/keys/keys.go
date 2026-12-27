@@ -31,12 +31,14 @@ const (
 	ReadOnly    Role = "read-only"
 	ReadWrite   Role = "read-write"
 	Maintenance Role = "maintenance"
+	// Sync may only replicate (/v1/sync/*), and only where sync_server allows it.
+	Sync Role = "sync"
 )
 
 // ParseRole validates a role name.
 func ParseRole(s string) (Role, error) {
 	switch r := Role(s); r {
-	case ReadOnly, ReadWrite, Maintenance:
+	case ReadOnly, ReadWrite, Maintenance, Sync:
 		return r, nil
 	}
 	return "", fmt.Errorf("unknown role %q", s)

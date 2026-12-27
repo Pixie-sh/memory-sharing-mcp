@@ -1,0 +1,74 @@
+---
+# Five simulated user devices. Each runs its own gateway and Mnemosyne store,
+# chains recall to the next device in a ring, and MASTER replicates with all.
+#   lab/lab.sh up [MASTER=deviceN] [SYNC_INTERVAL=2m]
+x-device: &device
+  build: {context: .., dockerfile: lab/Dockerfile}
+  image: msm-lab
+  restart: unless-stopped
+  environment: &env
+    NODES: device1 device2 device3 device4 device5
+    MASTER: ${MASTER:-device1}
+    SYNC_INTERVAL: ${SYNC_INTERVAL:-2m}
+    SYNC_POLICY: ${SYNC_POLICY:-flag}
+    SYNC_DIRECTION: ${SYNC_DIRECTION:-both}
+    NEXT_MIN_SCORE: ${NEXT_MIN_SCORE:-0.3}
+  healthcheck:
+    test: ["CMD", "curl", "-sf", "http://127.0.0.1:8790/readyz"]
+    interval: 5s
+    retries: 60
+
+services:
+  device1:
+    <<: *device
+    hostname: device1
+    environment:
+      <<: *env
+      NODE: device1
+    volumes:
+      - device1:/lab/state
+      - shared:/lab/shared
+  device2:
+    <<: *device
+    hostname: device2
+    environment:
+      <<: *env
+      NODE: device2
+    volumes:
+      - device2:/lab/state
+      - shared:/lab/shared
+  device3:
+    <<: *device
+    hostname: device3
+    environment:
+      <<: *env
+      NODE: device3
+    volumes:
+      - device3:/lab/state
+      - shared:/lab/shared
+  device4:
+    <<: *device
+    hostname: device4
+    environment:
+      <<: *env
+      NODE: device4
+    volumes:
+      - device4:/lab/state
+      - shared:/lab/shared
+  device5:
+    <<: *device
+    hostname: device5
+    environment:
+      <<: *env
+      NODE: device5
+    volumes:
+      - device5:/lab/state
+      - shared:/lab/shared
+
+volumes:
+  device1: {}
+  device2: {}
+  device3: {}
+  device4: {}
+  device5: {}
+  shared: {}
