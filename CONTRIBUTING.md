@@ -21,7 +21,7 @@ uv tool install mnemosyne-memory==3.15.1
 
 ## Checks
 
-CI runs these on Linux and macOS; run them before opening a pull request:
+CI runs these on Linux; run them before opening a pull request:
 
 ```bash
 test -z "$(gofmt -l .)"
